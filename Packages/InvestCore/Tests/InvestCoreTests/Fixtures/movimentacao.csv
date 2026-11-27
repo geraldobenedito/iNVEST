@@ -1,0 +1,4 @@
+Entrada/Saída;Data;Movimentação;Produto;Instituição;Quantidade;Preço unitário;Valor da Operação
+Crédito;20/11/2026;Dividendo;PETR4 - PETROBRAS PN;Corretora Exemplo;100;0,50;50,00
+Crédito;20/11/2026;Dividendo;PETR4 - PETROBRAS PN;Corretora Exemplo;100;0,50;50,00
+Crédito;23/11/2026;Transferência - Liquidação;PETR4 - PETROBRAS PN;Corretora Exemplo;10;40,00;400,00
