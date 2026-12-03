@@ -1,4 +1,5 @@
 import XCTest
+import CSQLite
 @testable import InvestCore
 
 final class FamilyTests:XCTestCase {
@@ -233,6 +234,44 @@ final class FamilyTests:XCTestCase {
         let reopened=try FamilyDatabase(url:url)
         XCTAssertEqual(try reopened.value(Portfolio.self,"portfolio",in:"account-a:family")?.total,2000)
         XCTAssertEqual(try reopened.value([FamilyOperation].self,"outbox",in:"account-a:family")?.first?.id,op.id)
+        XCTAssertEqual(try reopened.outboxCount(in: "account-a:family"), 1)
+        XCTAssertEqual(try reopened.outboxCount(in: "account-b:family"), 0)
+    }
+
+    func testSQLiteMigratesExistingOutboxAndAnOlderWriterInvalidatesTheCount() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("family.sqlite")
+        let portfolio = try family()
+        let first = FamilyOperation(before: [:], after: try FamilyLedger.entities(portfolio), actorID: "a", label: "Criar")
+        let second = FamilyOperation(before: [:], after: [:], actorID: "a", label: "Outra alteração")
+        let legacyBytes = try FamilyCodec.encode([first])
+        let legacyPayload = legacyBytes.map { String(format: "%02x", $0) }.joined()
+        var oldConnection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &oldConnection), SQLITE_OK)
+        defer { sqlite3_close(oldConnection) }
+        XCTAssertEqual(sqlite3_exec(oldConnection, """
+            CREATE TABLE cache(workspace TEXT NOT NULL,key TEXT NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(workspace,key));
+            INSERT INTO cache(workspace,key,payload) VALUES('home','outbox',X'\(legacyPayload)');
+            """, nil, nil, nil), SQLITE_OK)
+
+        let db = try FamilyDatabase(url: url)
+        XCTAssertEqual(try db.data("outbox", in: "home"), legacyBytes)
+        XCTAssertEqual(try db.outboxCount(in: "home"), 1)
+        try db.enqueue(contentsOf: [first, second, second], portfolio: portfolio, workspace: "home")
+        XCTAssertEqual(try db.outboxCount(in: "home"), 2)
+        XCTAssertEqual(try db.value([FamilyOperation].self, "outbox", in: "home")?.map(\.id), [first.id, second.id])
+
+        XCTAssertEqual(sqlite3_exec(oldConnection, """
+            INSERT OR REPLACE INTO cache(workspace,key,payload) VALUES('home','outbox',X'\(legacyPayload)')
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try db.outboxCount(in: "home"), 1)
+        try db.setData(Data(), "test-empty", in: "other")
+        XCTAssertEqual(try db.data("test-empty", in: "other"), Data())
+        try db.clearWorkspace("home")
+        XCTAssertEqual(try db.outboxCount(in: "home"), 0)
+        XCTAssertEqual(try db.data("test-empty", in: "other"), Data())
     }
     func testInitialCommitWithFractionalMoneyAndDates() throws {
         for index in 0..<100 {
@@ -274,8 +313,10 @@ final class FamilyTests:XCTestCase {
         XCTAssertNil(try db.data("session",in:"installation"))
         XCTAssertNil(try db.data("outbox",in:"family"))
         XCTAssertNil(try db.data("portfolio",in:"family"))
+        XCTAssertEqual(try db.outboxCount(in: "family"), 0)
         try db.enqueue(op,portfolio:p,workspace:"family")
         XCTAssertEqual(try db.value([FamilyOperation].self,"outbox",in:"family")?.count,1)
+        XCTAssertEqual(try db.outboxCount(in: "family"), 1)
     }
     func testCaughtNestedFailureDoesNotRollbackOuterWrites() throws {
         let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".sqlite")

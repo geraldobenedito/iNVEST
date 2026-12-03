@@ -6,12 +6,48 @@ struct InvestApp: App {
     @UIApplicationDelegateAdaptor(InvestFamilyAppDelegate.self) private var appDelegate
     @State private var invitations=FamilyInvitationRouter.shared
     @State private var store = InvestStore()
+    @State private var access = AppAccessLock.shared
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
-            Group {if store.needsOnboarding {OnboardingView()} else {RootView()}}.environment(store).sheet(item:$invitations.invitation) {FamilyJoinView(invitation:$0).environment(store)}.tint(Theme.blue)
-                .environment(\.locale, Locale(identifier: "pt_BR"))
-                .preferredColorScheme(.light)
+            Group {
+                if access.isLocked {
+                    AppLockedView()
+                } else {
+                    unlockedContent
+                }
+            }
+            .environment(store).environment(store.subscription).environment(access)
+            .tint(Theme.blue)
+            .environment(\.locale, Locale(identifier: "pt_BR"))
+            .preferredColorScheme(.light)
+            .task { await store.subscription.refreshAccess() }
+            .task { await store.subscription.observeTransactions() }
+            .task { await store.subscription.observeStorefront() }
+            .task { await store.subscription.observeSubscriptionStatus() }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active {
+                    Task { await access.unlock(automatically: true) }
+                    Task { await store.subscription.refreshAccess() }
+                }
+            }
         }
+    }
+
+    private var unlockedContent: some View {
+        Group {
+            if store.subscription.hasAccess {
+                if store.needsOnboarding { OnboardingView() }
+                else { RootView() }
+            } else {
+                NavigationStack { SubscriptionView() }.id(store.subscriptionArchiveIdentity)
+            }
+        }
+        .sheet(item: Binding(
+            get: { !access.isLocked && store.subscription.hasAccess ? invitations.invitation : nil },
+            set: { if !access.isLocked && store.subscription.hasAccess { invitations.invitation = $0 } }
+        )) { FamilyJoinView(invitation: $0).environment(store) }
     }
 }
 
@@ -56,7 +92,15 @@ struct RootView: View {
         }
         .disabled(store.familyService?.isChangingWorkspace == true)
         .overlay {if store.familyService?.isChangingWorkspace == true {ProgressView("Preparando espaço da família…").padding(24).background(.regularMaterial,in:RoundedRectangle(cornerRadius:20))}}
-        .task {if store.initialImport {router.showImport=true;store.initialImport=false};store.scheduleJourney();await store.familyService?.resume();await store.refreshIndicators() }
+        .task {
+            if store.initialImport { router.showImport = true; store.initialImport = false }
+            if store.initialReserve { router.open(.retirementReserve, in: .lifePlan); store.initialReserve = false }
+            store.scheduleJourney()
+            await store.familyService?.resume()
+            store.scheduleJourney()
+            await store.refreshIndicators()
+        }
+        .onChange(of: store.retirementLocalFile) { _, _ in store.scheduleJourney() }
         .onChange(of:scenePhase) {_,phase in if phase == .active {store.scheduleJourney();Task{await store.familyService?.resume()}}}
         .alert("Não foi possível concluir", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             Button("Entendi", role: .cancel) { store.errorMessage = nil }

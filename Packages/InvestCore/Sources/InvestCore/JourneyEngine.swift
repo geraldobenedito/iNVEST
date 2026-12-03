@@ -38,16 +38,20 @@ public enum JourneyEngine {
         return result.sorted{$0.date == $1.date ? $0.id<$1.id:$0.date>$1.date}
     }
     public static func assets(_ p:Portfolio,selectedOwners:[String]?=nil, now:Date=Date())->WealthSummary {
+        assets(p, selectedOwners: selectedOwners, now: now, receipts: receipts(p))
+    }
+    private static func assets(_ p: Portfolio, selectedOwners: [String]?, now: Date, receipts: [IncomeReceipt]) -> WealthSummary {
         let policies=Dictionary(p.journeyState.assets.map{($0.id,$0)},uniquingKeysWith:{$1})
-        let evidence=Set(receipts(p).filter{$0.received && !$0.isExpense && $0.nature == .passive}.compactMap(\.assetID))
+        let recurring = PassiveIncomeEngine.recurringIncomeAssetIDs(p, policies: PassiveIncomeEngine.links(p))
+        let evidence=Set(receipts.filter{$0.received && !$0.isExpense && $0.nature == .passive}.compactMap(\.assetID))
         var items:[JourneyAsset]=[]
         for position in p.positions {
             let key="position:"+position.id,policy=policies["position:"+position.id]
-            items.append(.init(id:key,name:position.symbol+" · "+position.institution,value:position.currentValue,asOf:position.valuationDate,purpose:policy?.purpose ?? PassiveIncomeEngine.suggestedPurpose(position,hasIncome:evidence.contains(key),hasRecurringIncome:PassiveIncomeEngine.hasRecurringIncome(p,assetID:key)),isSuggested:policy==nil,participatesInPlan:policy?.participatesInPlan ?? true,isFinancial:true,isCash:false))
+            items.append(.init(id:key,name:position.symbol+" · "+position.institution,value:position.currentValue,asOf:position.valuationDate,purpose:policy?.purpose ?? PassiveIncomeEngine.suggestedPurpose(position,hasIncome:evidence.contains(key),hasRecurringIncome:recurring.contains(key)),isSuggested:policy==nil,participatesInPlan:policy?.participatesInPlan ?? true,isFinancial:true,isCash:false))
         }
         for property in p.wealthState.properties {
             let key="property:"+property.id.uuidString,policy=policies["property:"+property.id.uuidString]
-            let hasIncome=property.rentalAmount>0 || PassiveIncomeEngine.hasRecurringIncome(p,assetID:key) || evidence.contains(key)
+            let hasIncome=property.rentalAmount>0 || recurring.contains(key) || evidence.contains(key)
             let suggested:AssetPurpose=property.purpose=="Moradia" ? .personal:property.purpose=="Aluguel" ? (property.isRented(on: now) && hasIncome ? .distributes:.accumulates):property.purpose=="Sem receita" ? .accumulates:evidence.contains(key) ? .distributes:.unknown
             items.append(.init(id:key,name:property.name,value:property.ownedValue,asOf:property.asOf,purpose:policy?.purpose ?? suggested,isSuggested:policy==nil,participatesInPlan:policy?.participatesInPlan ?? (suggested == .distributes),isFinancial:false,isCash:false))
         }
@@ -66,8 +70,11 @@ public enum JourneyEngine {
         return .init(assets:items,knownGross:items.compactMap(\.value).reduce(0,+),debt:p.wealthState.liabilities.map(\.balance).reduce(0,+),isPartial:partial)
     }
     public static func receiptDigest(_ p:Portfolio,from:Date,through:Date)->String {
+        receiptDigest(receipts(p), from: from, through: through)
+    }
+    private static func receiptDigest(_ receipts: [IncomeReceipt], from: Date, through: Date) -> String {
         let start=calendar.startOfDay(for:from),end=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:through))!
-        let rows=receipts(p).filter{$0.received && $0.date>=start && $0.date<end}.sorted{$0.id<$1.id}.map {r in
+        let rows=receipts.filter{$0.received && $0.date>=start && $0.date<end}.sorted{$0.id<$1.id}.map {r in
             "\(r.id)|\(r.date.timeIntervalSince1970)|\(r.amount.map{NSDecimalNumber(decimal:$0).stringValue} ?? "?")|\(r.isExpense)|\(r.nature.rawValue)|\(r.assetID ?? "?")"
         }
         return FamilyCodec.hash(Data(rows.joined(separator:"\n").utf8))
@@ -76,16 +83,24 @@ public enum JourneyEngine {
         let selected=ownerIDs(raw,scope:scope)?.map{Optional($0)} ?? [nil]
         let target=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:through))!
         guard from<=through,!selected.isEmpty else{return false}
+        let start = calendar.startOfDay(for: from)
         return selected.allSatisfy {owner in
+            let declarations = raw.journeyState.coverage.filter {
+                $0.ownerID == owner && $0.from <= $0.through && $0.from < target && $0.through >= start
+            }.sorted { $0.from < $1.from }
+            guard !declarations.isEmpty else { return false }
             let source=owner.map{FamilyLedger.projection(raw,personID:$0)} ?? raw
-            let declarations=raw.journeyState.coverage.filter{$0.ownerID==owner && $0.from<=$0.through && $0.digest==receiptDigest(source,from:$0.from,through:$0.through)}.sorted{$0.from<$1.from}
-            var cursor=calendar.startOfDay(for:from)
+            let rows = receipts(source)
+            var cursor = start
             for entry in declarations {
                 let first=calendar.startOfDay(for:entry.from)
                 let last=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:entry.through))!
-                if first<=cursor {cursor=max(cursor,last)}
+                if first > cursor { return false }
+                guard last > cursor, entry.digest == receiptDigest(rows, from: entry.from, through: entry.through) else { continue }
+                cursor = last
+                if cursor >= target { return true }
             }
-            return cursor>=target
+            return false
         }
     }
     /// Uses the monthly contract amount in every month touched by the known term, through today.
@@ -152,8 +167,9 @@ public enum JourneyEngine {
 
     public static func income(_ raw:Portfolio,scope:FamilyScope,now:Date)->IncomeSummary {
         let p = scoped(raw, scope)
-        return income(raw, scope: scope, now: now, rows: receipts(p),
-                      wealth: assets(p, selectedOwners: ownerIDs(raw, scope: scope), now: now))
+        let rows = receipts(p)
+        return income(raw, scope: scope, now: now, rows: rows,
+                      wealth: assets(p, selectedOwners: ownerIDs(raw, scope: scope), now: now, receipts: rows))
     }
     private static func income(_ raw: Portfolio, scope: FamilyScope, now: Date,
                                rows: [IncomeReceipt], wealth: WealthSummary) -> IncomeSummary {
@@ -186,12 +202,13 @@ public enum JourneyEngine {
         let target=calendar.date(byAdding:.year,value:plan.targetAge,to:plan.birthDate)!
         return target>=end ? plan.monthlyContribution:0
     }
-    public static func dashboard(_ raw:Portfolio,scope:FamilyScope,now:Date=Date())->JourneyDashboard {
+    public static func dashboard(_ raw:Portfolio,scope:FamilyScope,now:Date=Date(),includeLegacyProjection:Bool=true)->JourneyDashboard {
         let p = scoped(raw, scope)
-        let wealth = assets(p, selectedOwners: ownerIDs(raw, scope: scope), now: now)
         let rows = receipts(p)
+        let wealth = assets(p, selectedOwners: ownerIDs(raw, scope: scope), now: now, receipts: rows)
         let summary = income(raw, scope: scope, now: now, rows: rows, wealth: wealth)
-        let report=JourneyProjectionEngine.project(raw,now:now)
+        let report = includeLegacyProjection ? JourneyProjectionEngine.project(raw, now: now) : nil
+        let hasPlan = includeLegacyProjection ? report != nil : raw.wealthState.plan?.confirmed == true
         let planSource=raw.family == nil ? raw:FamilyGoalEngine.planningPortfolio(raw)
         let start=monthStart(now),year=calendar.dateInterval(of:.year,for:now)!.start
         let monthActual=netContributions(planSource,from:start,to:now),yearActual=netContributions(planSource,from:year,to:now)
@@ -200,8 +217,8 @@ public enum JourneyEngine {
         var actions:[JourneyAction]=[],issues:[String]=[]
         if p.positions.isEmpty && p.wealthState.properties.isEmpty {actions.append(.init(id:"import",title:"Comece pelo seu patrimônio",detail:"Importe a B3 ou cadastre o que você já construiu.",button:"Trazer patrimônio",destination:.importData))}
         if wealth.isPartial {actions.append(.init(id:"valuation",title:"Complete sua base",detail:"Há avaliação ou caixa desconhecido. Os totais são parciais.",button:"Conferir patrimônio",destination:.classification));issues.append("Patrimônio parcial: avaliações ou caixa não confirmados.")}
-        if report==nil {actions.append(.init(id:"plan",title:"Dê uma direção ao patrimônio",detail:"Confirme a renda desejada, as datas e as premissas para calcular o caminho.",button:"Configurar plano",destination:.configurePlan))}
-        if report != nil,target>0,monthActual<target {actions.append(.init(id:"contribution",title:"Faltam \(FinancialFormat.money(target-monthActual)) neste mês",detail:"Meta de aporte: \(FinancialFormat.money(target)). Confirme apenas dinheiro novo, não compras ou reinvestimentos.",button:"Confirmar aporte",destination:.contribution))}
+        if !hasPlan {actions.append(.init(id:"plan",title:"Dê uma direção ao patrimônio",detail:"Confirme a renda desejada, as datas e as premissas para calcular o caminho.",button:"Configurar plano",destination:.configurePlan))}
+        if hasPlan,target>0,monthActual<target {actions.append(.init(id:"contribution",title:"Faltam \(FinancialFormat.money(target-monthActual)) neste mês",detail:"Meta de aporte: \(FinancialFormat.money(target)). Confirme apenas dinheiro novo, não compras ou reinvestimentos.",button:"Confirmar aporte",destination:.contribution))}
         if let report,report.gapAtGoal>0 {
             let detail=report.desiredDate<=now ? "A data planejada já chegou. Revise capital disponível, renda desejada ou uma nova data.":"O cenário pede mais \(FinancialFormat.money(Decimal(report.additionalMonthly))) por mês. Simule antes de mudar o plano."
             actions.append(.init(id:"pace",title:"Reforce o caminho até a data escolhida",detail:detail,button:"Comparar cenários",destination:.plan))

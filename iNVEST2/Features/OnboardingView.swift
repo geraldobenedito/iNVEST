@@ -97,6 +97,9 @@ struct OnboardingView:View {
                             Text("Sua carteira é local no modo individual. O compartilhamento com a família é opcional e usa o iCloud.").font(.caption)
                             if store.onboarding.wantsPlan && !store.reviewingTutorial && store.canonicalPortfolio.family==nil {Text("Suas respostas iniciais serão salvas como plano sem hipóteses confirmadas. Complete o wizard na aba Plano para calcular.").font(.caption)}
                             Button("Importar meus investimentos") {_ = store.finishOnboarding(importNow:true)}.frame(minHeight:44)
+                            Button("Quero começar a construir") {
+                                if store.finishOnboarding() { store.initialReserve = true }
+                            }.frame(minHeight: 44)
                             Button("Entrar no iNVEST") {_ = store.finishOnboarding()}.buttonStyle(.borderedProminent).frame(minHeight:44)
                             Text("Você pode rever esta introdução em Perfil → Rever introdução e primeiros passos.").font(.caption)
                         }

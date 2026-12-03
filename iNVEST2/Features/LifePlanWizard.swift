@@ -8,10 +8,33 @@ struct LifePlanEditorView:View {
     @State private var step=0
     @State private var loaded=false
     @State private var calculator=false
+    @State private var preview: Preview?
     private let titles=["Renda desejada","Prazo e aportes","Como simular","Revisão"]
-    private var result:JourneyProjection? {var p=store.planningPortfolio;p.wealthState.plan=plan;return JourneyProjectionEngine.project(p,estimateDate:false)}
-    private var validPlan:Bool {var p=store.planningPortfolio;p.positions=[];p.wealthState.plan=plan;return JourneyProjectionEngine.project(p,estimateDate:false) != nil}
-    private var canContinue:Bool {
+
+    private struct PreviewInput: Equatable, Sendable {
+        let step: Int
+        let revision: Int
+        let plan: LifePlan
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            guard lhs.step == rhs.step, lhs.revision == rhs.revision else { return false }
+            let a = lhs.plan
+            let b = rhs.plan
+            // Optional budget details only inform monthlyGoal.
+            return (a.birthDate, a.targetAge, a.finalAge, a.monthlyGoal, a.monthlyContribution)
+                == (b.birthDate, b.targetAge, b.finalAge, b.monthlyGoal, b.monthlyContribution)
+                && (a.realReturn, a.realIncomeRate, a.inflation, a.withdrawals, a.confirmed)
+                == (b.realReturn, b.realIncomeRate, b.inflation, b.withdrawals, b.confirmed)
+        }
+    }
+
+    private struct Preview: Sendable {
+        let input: PreviewInput
+        let isValid: Bool
+        let result: StrategicPlanReport?
+    }
+
+    private func canContinue(validPlan: Bool) -> Bool {
         switch step {
         case 0:plan.monthlyGoal>0
         case 1:store.canonicalPortfolio.family != nil || (plan.birthDate<=Date() && plan.targetAge<plan.finalAge && plan.monthlyContribution>=0)
@@ -20,6 +43,9 @@ struct LifePlanEditorView:View {
         }
     }
     var body:some View {
+        let input = PreviewInput(step: step, revision: store.portfolioRevision, plan: plan)
+        let current = preview.flatMap { $0.input == input ? $0 : nil }
+        let validPlan = current?.isValid == true
         VStack(spacing:0) {
             VStack(alignment:.leading,spacing:8) {
                 Text("Etapa \(step+1) de \(titles.count) · \(titles[step])").font(.subheadline.bold())
@@ -57,8 +83,10 @@ struct LifePlanEditorView:View {
                         }
                     }
                     Section("Você quer manter o patrimônio?") {
-                        Toggle("Permitir usar parte do capital",isOn:$plan.withdrawals)
-                        Text(plan.withdrawals ? "A simulação permite consumir o capital ao longo do período, até a idade final informada.":"A simulação busca pagar sua renda preservando o poder de compra do capital.").font(.caption)
+                        Toggle("Permitir retiradas do capital disponível", isOn: $plan.withdrawals)
+                        Text(plan.withdrawals
+                             ? "O plano pode usar parte do dinheiro disponível para pagar a renda desejada. Para usar o valor de um imóvel, simule sua venda em Meu plano."
+                             : "O plano usa a renda projetada dos investimentos e os demais fluxos para preservar o capital disponível.").font(.caption)
                     }
                 }
                 if step==2 {
@@ -70,7 +98,9 @@ struct LifePlanEditorView:View {
                         }}
                     }
                     PlanAssumptionsEditor(plan:$plan)
-                    if !validPlan {
+                    if current == nil && plan.confirmed {
+                        ProgressView("Conferindo as hipóteses…")
+                    } else if !validPlan {
                         Text("Para continuar, confirme as hipóteses e confira o prazo. Na família, os participantes do plano precisam ter nascimento, idade desejada e aporte preenchidos. Se você deseja preservar o capital, a taxa de renda não pode superar a de crescimento.").font(.caption).foregroundStyle(Theme.amber)
                     }
                 }
@@ -80,16 +110,28 @@ struct LifePlanEditorView:View {
                         Text("Meta total, em poder de compra de hoje. Despesas e dependentes já foram considerados ao escolher esse valor.").font(.caption)
                         Text("Crescimento real: \(plan.realReturn.formatted())% ao ano · renda real: \(plan.realIncomeRate.formatted())% ao ano").font(.subheadline)
                     }
-                    if let result {
+                    if let result = current?.result {
                         Section("Seu caminho calculado") {
-                            metric("Capital financeiro hoje",result.capitalNow)
-                            metric("Capital necessário na data escolhida",result.requiredAtGoal)
-                            metric("Projetado na data escolhida",result.projectedAtGoal)
-                            metric("Aporte mensal adicional",result.additionalMonthly)
-                            JourneyChart(report:result,baseline:nil,throughGoal:true)
-                            Text("O valor dos imóveis continua no patrimônio. Somente sua renda recorrente participa do plano; o imóvel não é vendido pela simulação. As distribuições financeiras não são contadas duas vezes.").font(.caption)
+                            if let opening = result.periods.first {
+                                metric("Capital disponível hoje", opening.available)
+                            }
+                            if let needed = result.requiredAtGoal {
+                                metric("Capital necessário na data escolhida", needed)
+                            }
+                            if let goal = result.goalPeriod {
+                                metric("Capital disponível projetado na data", goal.available)
+                                metric("Renda recorrente projetada por mês", goal.recurringIncome)
+                            }
+                            if let additional = result.additionalMonthly, additional > 0 {
+                                metric("Aporte mensal adicional", additional)
+                            }
+                            if !result.issues.isEmpty {
+                                Label("Projeção parcial · dados a conferir", systemImage: "exclamationmark.circle")
+                                    .font(.subheadline).foregroundStyle(Theme.amber)
+                            }
+                            Text("O patrimônio inclui imóveis e investimentos com restrição de saque. O plano usa os recursos disponíveis na data e os fluxos recorrentes.").font(.caption)
                         }
-                    }
+                    } else if current == nil { ProgressView("Calculando sua projeção…") }
                     Section {
                         Button("Guardar meu plano") {if store.update({$0.wealthState.plan=plan}) {dismiss()}}.buttonStyle(.borderedProminent).disabled(!validPlan)
                     }
@@ -98,11 +140,23 @@ struct LifePlanEditorView:View {
             HStack {
                 if step>0 {Button("Voltar") {step-=1}.frame(minWidth:70,minHeight:44)}
                 Spacer()
-                if step<3 {Button("Continuar") {step+=1}.buttonStyle(.borderedProminent).frame(minHeight:44).disabled(!canContinue)}
+                if step<3 {Button("Continuar") {step+=1}.buttonStyle(.borderedProminent).frame(minHeight:44).disabled(!canContinue(validPlan: validPlan))}
             }.padding().background(Theme.background)
         }.navigationTitle("Configurar meu plano").navigationBarTitleDisplayMode(.inline)
             .onAppear {if !loaded {plan=store.planningPortfolio.wealthState.plan ?? LifePlan();loaded=true}}
             .sheet(isPresented:$calculator) {IncomeBudgetWizard(plan:plan) {budget,dependents,total in plan.budget=budget;plan.dependents=dependents;plan.monthlyGoal=total}}
+            .task(id: input) {
+                guard input.step >= 2, input.plan.confirmed else { return }
+                if input.step == 2 {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+                guard !Task.isCancelled else { return }
+                var portfolio = store.planningPortfolio
+                portfolio.wealthState.plan = input.plan
+                let result = await buildStrategicPlan(portfolio, now: Date(), estimateDate: false, retirement: store.retirement.settings)
+                guard !Task.isCancelled else { return }
+                preview = Preview(input: input, isValid: result != nil, result: result)
+            }
     }
     private func metric(_ title:String,_ value:Double)->some View {VStack(alignment:.leading,spacing:4) {Text(title).font(.caption);Text(FinancialFormat.money(Decimal(value))).font(.title3.bold()).moneyPrivacy(store.hideValues)}}
 }

@@ -13,8 +13,8 @@ struct PortfolioView: View {
     @State private var showImport = false
     @State private var sort: PositionSort = .value
     @ScaledMetric(relativeTo: .body) private var classCardWidth = 142.0
-    private var filtered: [Position] {
-        store.portfolio.positions.filter {
+    private func filteredPositions(_ positions: [Position]) -> [Position] {
+        positions.filter {
             (assetClass == nil || $0.assetClass == assetClass) &&
             (query.isEmpty || ($0.symbol + $0.name + $0.institution).localizedCaseInsensitiveContains(query))
         }.sorted {
@@ -26,12 +26,17 @@ struct PortfolioView: View {
         }
     }
     var body: some View {
+        let portfolio = store.portfolio
+        let filtered = filteredPositions(portfolio.positions)
+        let byClass = Dictionary(grouping: portfolio.positions, by: \.assetClass)
         Screen {
             PageHeading(eyebrow: "Seus investimentos", title: "Minha carteira.", subtitle: "Explore por classe, ativo ou instituição.")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    classCard(nil)
-                    ForEach(AssetClass.allCases.filter { kind in store.portfolio.positions.contains { $0.assetClass == kind } }) { kind in classCard(kind) }
+                    classCard(nil, positions: portfolio.positions)
+                    ForEach(AssetClass.allCases.filter { byClass[$0] != nil }) { kind in
+                        classCard(kind, positions: byClass[kind] ?? [])
+                    }
                 }
             }
             HStack {
@@ -41,7 +46,7 @@ struct PortfolioView: View {
                     Text(filtered.contains { $0.currentValue == nil } ? "Total parcial da seleção" : "Total da seleção").font(.caption2).foregroundStyle(Theme.muted)
                     Text(!filtered.isEmpty && filtered.allSatisfy { $0.currentValue == nil } ? "Sem avaliação" : FinancialFormat.money(filtered.compactMap(\.currentValue).reduce(0, +)))
                         .font(.title3.weight(.semibold)).moneyPrivacy(store.hideValues)
-                    } else if let date = store.portfolio.lastPositionDate {
+                    } else if let date = portfolio.lastPositionDate {
                         Text("Base de \(date.formatted(date: .numeric, time: .omitted))").font(.caption2).foregroundStyle(Theme.muted)
                     }
                 }
@@ -53,7 +58,7 @@ struct PortfolioView: View {
                 }.accessibilityIdentifier("portfolio-sort").accessibilityValue(sort.rawValue)
             }
             if filtered.isEmpty {
-                if store.portfolio.positions.isEmpty {
+                if portfolio.positions.isEmpty {
                     Card {
                         Label("Sua carteira começa com um extrato", systemImage: "tray.and.arrow.down").font(.headline)
                         Text("Traga a posição da B3, XP ou UBS para reunir seus investimentos aqui.").font(.subheadline).foregroundStyle(Theme.muted)
@@ -85,9 +90,8 @@ struct PortfolioView: View {
             .sheet(isPresented: $showNew) { PositionEditor() }
             .sheet(isPresented: $showImport) { ImportView() }
     }
-    private func classCard(_ kind: AssetClass?) -> some View {
+    private func classCard(_ kind: AssetClass?, positions: [Position]) -> some View {
         let selected = assetClass == kind
-        let positions = store.portfolio.positions.filter { kind == nil || $0.assetClass == kind }
         let values = positions.compactMap(\.currentValue)
         return Button { assetClass = kind } label: {
             VStack(alignment: .leading, spacing: 10) {
@@ -109,14 +113,22 @@ struct PositionDetail: View {
     @Environment(InvestStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     var positionID: String
+    var showOriginalPosition = false
     @State private var editing: Position?
     @State private var confirmDelete = false
     @State private var quoteStatus: String?
-    private var position: Position? { store.portfolio.positions.first { $0.id == positionID } }
+    private var position: Position? {
+        let positions = showOriginalPosition ? store.canonicalPortfolio.positions : store.portfolio.positions
+        return positions.first { $0.id == positionID }
+    }
     var body: some View {
         Screen {
             if let position {
                 PageHeading(eyebrow: position.assetClass.title, title: position.symbol, subtitle: position.name)
+                if showOriginalPosition, store.planningPortfolio.family != nil {
+                    Text("Posição original cadastrada · antes da divisão patrimonial.")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                }
                 Card {
                     Text(position.currentValue.map(FinancialFormat.money) ?? "Sem avaliação").font(.largeTitle.weight(.medium)).moneyPrivacy(store.hideValues)
                     detail("Quantidade",position.brokerage?.quantityIsReported == false ? "Não informada no extrato":FinancialFormat.number(position.quantity,digits:6))
@@ -151,6 +163,19 @@ struct PositionDetail: View {
                         Text("O campo original da UBS é preservado para conferência. Não representa custo médio fiscal em reais.").font(.caption).foregroundStyle(Theme.muted)
                     }
                 }
+                Card {
+                    SectionHeading(title: "Como este ativo paga", caption: nil)
+                    Text(PaymentPattern.detect(position).title)
+                    Text("Exposição · " + InvestmentExposure.classify(position).title)
+                    Text("Moeda do extrato · " + (position.brokerage?.valueCurrency ?? "BRL"))
+                    Text("Mercado ou custódia · " + (position.brokerage?.market ?? position.institution))
+                    let pattern = PaymentPattern.detect(position)
+                    if pattern.installments != nil || pattern == .coupon || pattern == .maturity {
+                        NavigationLink { PositionPaymentEditor(position: position) } label: {
+                            Label("Programar fluxo deste ativo", systemImage: "calendar").frame(minHeight: 44)
+                        }
+                    }
+                }
                 NavigationLink { CostReviewView(symbol:position.symbol,initialOwnerID:store.canonicalPortfolio.family?.assignments["position:"+position.id]?.first?.personID) } label: { Label("Preço médio e conciliação",systemImage:"checkmark.shield").frame(minHeight:44) }
                 Text("O valor unitário implícito é o total dividido pela quantidade. Ele não é preço médio fiscal nem uma cotação em tempo real.")
                     .font(.caption).foregroundStyle(Theme.muted)
@@ -166,7 +191,7 @@ struct PositionDetail: View {
                         Text("A consulta de Mercado é separada da cotação aplicada ao patrimônio.").font(.caption).foregroundStyle(Theme.muted)
                     }
                 }
-                if position.supportsMarketValuation {
+                if position.supportsMarketValuation, !showOriginalPosition {
                     Button {
                         Task { quoteStatus = await store.revaluePositions(positionID: position.id) }
                     } label: {
@@ -174,8 +199,10 @@ struct PositionDetail: View {
                     }.buttonStyle(ActionSurfaceStyle()).disabled(store.isRefreshing)
                     if let quoteStatus { Text(quoteStatus).font(.caption).foregroundStyle(Theme.muted) }
                 }
-                PrimaryButton(title: "Editar investimento", icon: "square.and.pencil") { editing = position }
-                Button("Excluir posição", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
+                if !showOriginalPosition {
+                    PrimaryButton(title: "Editar investimento", icon: "square.and.pencil") { editing = position }
+                    Button("Excluir posição", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
+                }
             }
         }.navigationTitle("Investimento").navigationBarTitleDisplayMode(.inline)
             .sheet(item: $editing) { PositionEditor(existing: $0) }

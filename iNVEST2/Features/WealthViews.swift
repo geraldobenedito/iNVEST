@@ -2,39 +2,6 @@ import SwiftUI
 import Charts
 import InvestCore
 
-struct WealthHomeView: View {
-    @Environment(InvestStore.self) private var store
-    @State private var editor: String?
-    var body: some View {
-        List {
-            Section {
-                Text(store.netWorthTitle).font(.headline)
-                Text(FinancialFormat.money(store.journey?.wealth.knownNet ?? store.portfolio.netWorth)).font(.largeTitle.bold()).moneyPrivacy(store.hideValues)
-                Text("Ativos financeiros + sua participação nos imóveis + caixa confirmado − suas dívidas. Avaliações têm datas próprias.").font(.caption)
-                if store.journey?.wealth.isPartial == true { Text("Total parcial: há avaliações ou caixa não confirmados.").foregroundStyle(Theme.amber) }
-            }
-            Section("Finalidades") {NavigationLink("Bens geradores de renda",value:JourneyRoute.incomeAssets);NavigationLink("Demais bens e titularidade",value:JourneyRoute.otherAssets);NavigationLink(value:JourneyRoute.classification) {Text("Finalidades e capital do plano")}}
-            Section("Investimentos") { NavigationLink("Carteira de investimentos") { PortfolioView() }; NavigationLink("Evolução e indicadores") { WealthEvolutionView() }; NavigationLink("Importações e reversões") { ImportHistoryView() } }
-            Section("Imóveis e lotes") {
-                ForEach(store.portfolio.wealthState.properties) { property in
-                    NavigationLink { WealthEntryEditor(kind:"Imóvel",property:property) } label: {
-                        VStack(alignment:.leading) { Text(property.name); FamilyOwnerCaption(key:"property:"+property.id.uuidString); Text("\(property.purpose) · \(FinancialFormat.money(property.ownedValue)) · \(property.asOf.formatted(date:.numeric,time:.omitted))").font(.caption).foregroundStyle(.secondary) }
-                    }
-                }
-                Button("Adicionar imóvel ou lote") { editor="Imóvel" }
-            }
-            Section("Dívidas") {
-                ForEach(store.portfolio.wealthState.liabilities) { debt in
-                    NavigationLink { WealthEntryEditor(kind:"Dívida",liability:debt) } label: { VStack(alignment:.leading) { Text(debt.name); Text("\(FinancialFormat.money(debt.balance)) · \(debt.asOf.formatted(date:.numeric,time:.omitted))").font(.caption) } }
-                }
-                Button("Declarar saldo devedor") { editor="Dívida" }
-                Text("Somente o saldo informado é abatido. Não há simulação de juros ou amortizações.").font(.caption)
-            }
-        }.navigationTitle("Patrimônio").sheet(item:Binding(get:{editor.map(EditorRoute.init)},set:{editor=$0?.id})) { route in NavigationStack { WealthEntryEditor(kind:route.id) } }
-    }
-}
-private struct EditorRoute: Identifiable { var id: String; init(_ id:String) { self.id=id } }
-
 struct WealthEntryEditor: View {
     @Environment(InvestStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -207,52 +174,76 @@ struct WealthEntryEditor: View {
 
 struct WealthEvolutionView: View {
     @Environment(InvestStore.self) private var store
-    @State private var ipca: [IndicatorPoint] = []
-    @State private var cdi: [IndicatorPoint] = []
-    @State private var failure: String?
-    @State private var ipcaLoaded = false
-    @State private var cdiLoaded = false
-    private var benchmarkWindow:String {"\(store.portfolio.history.map(\.date).min()?.timeIntervalSince1970 ?? 0):\(store.portfolio.history.map(\.date).max()?.timeIntervalSince1970 ?? 0)"}
+    @State private var benchmarks: Benchmarks?
+
+    private struct BenchmarkValue {
+        let change: Decimal
+        let lastDate: Date
+    }
+
+    private struct Benchmarks {
+        let window: DateInterval
+        let ipca: BenchmarkValue?
+        let cdi: BenchmarkValue?
+        let failure: String?
+    }
+
     var body: some View {
+        let portfolio = store.portfolio
+        let first = portfolio.history.min { $0.date < $1.date }
+        let last = portfolio.history.max { $0.date < $1.date }
+        let window: DateInterval? = if let first, let last, first.date < last.date {
+            DateInterval(start: first.date, end: last.date)
+        } else { nil }
         List {
-            Section { PortfolioOverview(portfolio:store.portfolio,hideValues:store.hideValues,onTogglePrivacy:{store.hideValues.toggle()}) }
+            Section {
+                PortfolioOverview(portfolio: portfolio, hideValues: store.hideValues,
+                                  onTogglePrivacy: { store.hideValues.toggle() },
+                                  netWorthTitle: store.netWorthTitle, wealth: store.journey?.wealth,
+                                  wealthHistory: store.wealthHistory, isLoadingWealthHistory: store.isLoadingWealthHistory,
+                                  importPoints: PortfolioTimeline.importPoints(in: store.canonicalPortfolio, scope: store.familyScope))
+            }
             Section { NavigationLink("Calcular desempenho com fluxos conferidos") { PerformanceCalculatorView() } }
-            Section("Índices acumulados no histórico disponível") {
-                if let first=store.portfolio.history.min(by:{$0.date<$1.date}), let last=store.portfolio.history.max(by:{$0.date<$1.date}), first.date < last.date {
-                    let inflation=BenchmarkEngine.compound(ipca.map(\.value))
-                    if !ipca.isEmpty { Text("IPCA: \(FinancialFormat.number(inflation*100))%"); Text("Saldo final deflacionado pelos meses completos disponíveis: \(FinancialFormat.money(last.total/(1+inflation)))").moneyPrivacy(store.hideValues) }
-                    if !cdi.isEmpty { Text("CDI: \(FinancialFormat.number(BenchmarkEngine.compound(cdi.map(\.value))*100))%") }
-                    if ipcaLoaded && ipca.isEmpty { Text("IPCA: sem mês completo publicado no período.").font(.caption) }
-                    if cdiLoaded && cdi.isEmpty { Text("CDI: sem dados publicados no período.").font(.caption) }
-                    Text("Saldos incluem aportes e retiradas. Índices não são rentabilidade da carteira. IPCA usa apenas meses publicados completos dentro da janela; sem interpolação diária.").font(.caption)
-                    if let date=ipca.last?.date { Text("Última referência IPCA: \(date.formatted(date:.numeric,time:.omitted))").font(.caption) }
-                } else { Text("Importe posições de pelo menos duas datas para construir o histórico.") }
-                if let failure { Text(failure).foregroundStyle(Theme.amber) }
+            Section("Índices no período dos extratos") {
+                if let window, let last {
+                    if let benchmarks, benchmarks.window == window {
+                        if let ipca = benchmarks.ipca {
+                            Text("IPCA: \(FinancialFormat.number(ipca.change * 100))%")
+                            Text("Saldo do último extrato ajustado pelo IPCA disponível: \(FinancialFormat.money(last.total / (1 + ipca.change)))")
+                                .moneyPrivacy(store.hideValues)
+                            Text("Última referência IPCA: \(ipca.lastDate.formatted(date: .numeric, time: .omitted))").font(.caption)
+                        }
+                        if let cdi = benchmarks.cdi { Text("CDI: \(FinancialFormat.number(cdi.change * 100))%") }
+                        if let failure = benchmarks.failure {
+                            Text(failure).foregroundStyle(Theme.amber)
+                        } else {
+                            if benchmarks.ipca == nil { Text("IPCA: sem mês completo publicado no período.").font(.caption) }
+                            if benchmarks.cdi == nil { Text("CDI: sem dados publicados no período.").font(.caption) }
+                        }
+                    } else {
+                        ProgressView("Consultando IPCA e CDI…")
+                    }
+                    Text("Fonte dos índices: Banco Central. O ajuste pelo IPCA considera somente os meses completos publicados.").font(.caption)
+                } else { Text("IPCA e CDI aparecem quando há extratos de pelo menos duas datas.") }
             }
-        }.navigationTitle("Evolução").task(id:benchmarkWindow) {
-            ipca=[];cdi=[];failure=nil;ipcaLoaded=false;cdiLoaded=false
-            guard let first=store.portfolio.history.map(\.date).min(),let last=store.portfolio.history.map(\.date).max(),first<last else { return }
+        }.navigationTitle("Evolução").task(id: window) {
+            guard let window, benchmarks?.window != window else { return }
             let client = MarketClient()
-            async let inflation = client.benchmark(series: 433, from: first, to: last)
-            async let interest = client.benchmark(series: 12, from: first, to: last)
-            do {
-                let points = try await inflation
-                try Task.checkCancellation()
-                ipca = points
-                ipcaLoaded = true
-            } catch {
-                guard !Task.isCancelled else { return }
-                failure = "Não foi possível consultar o IPCA."
+            async let inflation = try? client.benchmark(series: 433, from: window.start, to: window.end)
+            async let interest = try? client.benchmark(series: 12, from: window.start, to: window.end)
+            let (ipca, cdi) = await (inflation, interest)
+            guard !Task.isCancelled else { return }
+            let failure: String? = switch (ipca, cdi) {
+            case (nil, nil): "Não foi possível consultar os índices."
+            case (nil, _): "Não foi possível consultar o IPCA."
+            case (_, nil): "Não foi possível consultar o CDI."
+            default: nil
             }
-            do {
-                let points = try await interest
-                try Task.checkCancellation()
-                cdi = points
-                cdiLoaded = true
-            } catch {
-                guard !Task.isCancelled else { return }
-                failure = ipcaLoaded ? "Não foi possível consultar o CDI." : "Não foi possível consultar os índices."
+            func accumulated(_ points: [IndicatorPoint]?) -> BenchmarkValue? {
+                guard let points, let last = points.last else { return nil }
+                return .init(change: BenchmarkEngine.compound(points.map(\.value)), lastDate: last.date)
             }
+            benchmarks = .init(window: window, ipca: accumulated(ipca), cdi: accumulated(cdi), failure: failure)
         }
     }
 }
@@ -318,58 +309,4 @@ struct PerformanceCalculatorView: View {
             cdi=BenchmarkEngine.compound(daily.map(\.value));ipca=BenchmarkEngine.compound(monthly.map(\.value))
         }catch{self.error=error.localizedDescription}
     }
-}
-
-struct LifePlanView: View {
-    @Environment(InvestStore.self) private var store
-    @Environment(AppRouter.self) private var router
-    @State private var section=0
-    var body:some View {
-        Screen {
-            Picker("Informações do plano",selection:$section) {Text("Resumo").tag(0);Text("Evolução").tag(1);Text("Renda desejada").tag(2)}.pickerStyle(.segmented)
-
-            if section==2 {
-                Card {
-                    SectionHeading(title:"Como você chegou à renda desejada",caption:"Orçamento e dependentes são auxiliares da meta total")
-                    if let plan=store.planningPortfolio.wealthState.plan {
-                        Text(FinancialFormat.money(plan.monthlyGoal)+" / mês").font(.title.bold()).moneyPrivacy(store.hideValues)
-                        Text("Despesas gerais: \(FinancialFormat.money(plan.budget.map(\.monthlyCost).reduce(0,+))) / mês").moneyPrivacy(store.hideValues)
-                        ForEach(plan.dependents) {child in
-                            Text("\(child.name): \(FinancialFormat.money(IncomeBudgetEngine.dependentMonthly(child))) / mês").moneyPrivacy(store.hideValues)
-                        }
-                        Text("O orçamento é uma referência. A projeção usa somente a renda desejada acima, sem somar dependentes ou despesas outra vez.").font(.caption).foregroundStyle(Theme.muted)
-                    } else {Text("Use Calcular renda desejada na configuração para estimar seu padrão de vida com perguntas sobre casa, saúde, deslocamento, viagens e dependentes.")}
-                }
-            }
-            if let report=store.journey?.projection {
-                if section==0 {
-                VStack(alignment:.leading,spacing:14) {Label(store.canonicalPortfolio.family==nil ? "Meu plano de renda":"Plano da família",systemImage:"target").font(.headline);JourneyGoalSummary(report:report)}.padding(20).foregroundStyle(.white).background(Theme.hero,in:RoundedRectangle(cornerRadius:26))
-                Card {
-                    SectionHeading(title:"Sua data e seu ritmo",caption:"Cenário constante · valores em reais de hoje")
-                    planMetric("Projetado na data escolhida",report.projectedAtGoal)
-                    planMetric("Distância projetada nessa data",report.gapAtGoal)
-                    planMetric("Aporte mensal configurado",report.monthlyConfigured)
-                    if report.desiredDate>report.referenceDate {planMetric("Reforço mensal calculado",report.additionalMonthly)} else {Text("A data planejada já chegou. Revise o capital, a renda desejada ou uma nova data.").font(.subheadline)}
-                    Text(report.estimatedDate.map{"No ritmo configurado, primeira data viável: \($0.formatted(date:.abbreviated,time:.omitted))"} ?? "O ritmo atual não alcança a meta dentro do horizonte informado.").font(.subheadline)
-                    Text(report.feasible ? "O cenário calculado sustenta a meta nas hipóteses informadas.":"Revise aportes, prazo ou renda desejada. O cenário atual não sustenta a meta.").font(.caption).foregroundStyle(Theme.muted)
-                }
-                }
-                if section==1 {
-                Card {
-                    SectionHeading(title:"Evolução esperada",caption:"Plano salvo × cenário atual · até o fim do horizonte")
-                    JourneyChart(report:report,baseline:store.journey?.baseline)
-                    if let baseline=store.journey?.baseline {Text("Referência preservada desde \(baseline.date.formatted(date:.numeric,time:.omitted)). Novas importações atualizam o cenário, sem mover esta referência.").font(.caption)}
-                    Text("Evolução observada do patrimônio e comparação IPCA/CDI estão em Patrimônio → Evolução e indicadores. A projeção não substitui o histórico real.").font(.caption).foregroundStyle(Theme.muted)
-                }
-                Card {SectionHeading(title:"Marcos anuais",caption:"Início de cada ano · capacidade do capital financeiro, antes dos fluxos imobiliários");ForEach(report.points) {JourneyMilestone(point:$0)}}
-                }
-
-            } else if section != 2 {ContentUnavailableView("Seu plano começa aqui",systemImage:"target",description:Text("Defina a renda mensal, a data de realização e confirme as premissas. O resultado aparecerá também no Início."))}
-            PrimaryButton(title:"Configurar meu plano",icon:"slider.horizontal.3") {router.open(.planEditor)}
-            Button("Comparar cenários") {router.open(.scenarios)}.buttonStyle(ActionSurfaceStyle())
-            Button("Aportes e retiradas confirmados") {router.open(.contributions)}.buttonStyle(ActionSurfaceStyle())
-            Card {Text("Imóveis não são liquidados na projeção. Aluguéis e custos recorrentes classificados entram separadamente; o saldo de dívidas é considerado sem projetar juros ou amortizações. Retorno real desconta inflação. Não é uma garantia de renda futura.").font(.caption).foregroundStyle(Theme.muted)}
-        }.navigationTitle("Meu plano").navigationBarTitleDisplayMode(.inline)
-    }
-    private func planMetric(_ title:String,_ value:Double)->some View {VStack(alignment:.leading,spacing:4) {Text(title).font(.caption).foregroundStyle(Theme.muted);Text(FinancialFormat.money(Decimal(value))).font(.title3.bold()).moneyPrivacy(store.hideValues)}}
 }

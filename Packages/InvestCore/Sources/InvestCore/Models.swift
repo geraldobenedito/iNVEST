@@ -173,7 +173,10 @@ public struct ValuationSnapshot: Codable, Identifiable, Sendable {
     public var date: Date
     public var total: Decimal
     public var source: String
-    public init(date: Date, total: Decimal, source: String) { self.date = date; self.total = total; self.source = source }
+    public var isPartial: Bool?
+    public init(date: Date, total: Decimal, source: String, isPartial: Bool? = nil) {
+        self.date = date; self.total = total; self.source = source; self.isPartial = isPartial
+    }
 }
 
 public struct ImportRecord: Codable, Identifiable, Sendable {
@@ -184,6 +187,7 @@ public struct ImportRecord: Codable, Identifiable, Sendable {
     public var positions: Int
     public var movements: Int
     public var parserVersion: Int?
+    public var wealthMilestone: ImportWealthMilestone?
     public init(id: String, name: String, asOf: Date, positions: Int, movements: Int, parserVersion: Int? = nil) {
         self.id = id; self.name = name; self.importedAt = Date(); self.asOf = asOf
         self.positions = positions; self.movements = movements

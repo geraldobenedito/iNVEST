@@ -12,18 +12,16 @@ struct RadarView: View {
     @State private var showPlan = false
     @State private var showGoals = false
     @State private var showImport = false
-    private var insights: [RadarInsight] { RadarEngine.insights(store.portfolio) }
-    private var pending: Int { store.portfolio.orders.filter { $0.status == .planned || $0.status == .submitted }.count }
-    private var attentionCount: Int { insights.filter { $0.priority == .attention }.count }
     var body: some View {
+        let portfolio = store.portfolio
         Screen {
             PageHeading(eyebrow: "Estratégia em acompanhamento", title: "Seu radar.",
-                        subtitle: store.portfolio.lastPositionDate.map { "Carteira de \($0.formatted(date: .numeric, time: .omitted))" } ?? "Comece importando sua carteira")
+                        subtitle: portfolio.lastPositionDate.map { "Carteira de \($0.formatted(date: .numeric, time: .omitted))" } ?? "Comece importando sua carteira")
             Button {router.open(.market)} label:{Label("Mercado e indicadores",systemImage:"globe")}.buttonStyle(ActionSurfaceStyle())
             Picker("Área do Radar", selection: $selection) {
                 ForEach(RadarSection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
-            if store.portfolio.positions.isEmpty && selection != .plans {
+            if portfolio.positions.isEmpty && selection != .plans {
                 Card {
                     Label("Traga sua carteira para o Radar", systemImage: "dot.radiowaves.left.and.right").font(.headline)
                     Text("Com seu extrato, você acompanha concentração, vencimentos e a distância das suas metas.").font(.subheadline).foregroundStyle(Theme.muted)
@@ -31,28 +29,52 @@ struct RadarView: View {
                 }
             } else {
                 switch selection {
-                case .today: dailyBrief
-                case .allocation: allocation
-                case .plans: plans
+                case .today: dailyBrief(portfolio)
+                case .allocation: allocation(portfolio)
+                case .plans: plans(portfolio)
                 }
             }
+            NavigationLink(value: JourneyRoute.portfolioCoverage) {
+                Label("Dados e concentração da carteira", systemImage: "checkmark.shield")
+            }.buttonStyle(ActionSurfaceStyle())
+            NavigationLink(value: JourneyRoute.incomeCalendar) {
+                Label("Próximos pagamentos", systemImage: "calendar")
+            }.buttonStyle(ActionSurfaceStyle())
         }.navigationTitle("Radar").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Metas") { showGoals = true } } }
             .sheet(isPresented: $showPlan) { PlanEditor() }
             .sheet(isPresented: $showGoals) { GoalsEditor() }
             .sheet(isPresented: $showImport) { ImportView() }
     }
-    private var dailyBrief: some View {
-        VStack(alignment: .leading, spacing: 22) {
+    private func pendingCount(_ portfolio: Portfolio) -> Int {
+        portfolio.orders.count { $0.status == .planned || $0.status == .submitted }
+    }
+    private func dailyBrief(_ portfolio: Portfolio) -> some View {
+        let insights = RadarEngine.insights(portfolio).sorted { $0.priority.rawValue < $1.priority.rawValue }
+        let attentionCount = insights.count { $0.priority == .attention }
+        let now = Date()
+        let propertyFlows = Dictionary(grouping: portfolio.wealthState.entries.filter {
+            $0.recurring && $0.date <= now && ($0.endDate.map { $0 >= now } ?? true)
+        }, by: \.propertyID)
+        return VStack(alignment: .leading, spacing: 22) {
             Card {
                 SectionHeading(title:"Direção da sua renda",caption:"Renda passiva e patrimônio futuro")
-                if let projection=store.journey?.projection {
-                    Text("Distância projetada da meta familiar ou individual: \(FinancialFormat.money(Decimal(projection.gapAtGoal)))").moneyPrivacy(store.hideValues)
-                    Text("Capital necessário na data: \(FinancialFormat.money(Decimal(projection.requiredAtGoal)))").font(.caption).moneyPrivacy(store.hideValues)
-                } else {Text("Configure e confirme seu plano de renda para acompanhar a meta.")}
+                if let projection = store.strategicPlan {
+                    if let gap = projection.gapAtGoal {
+                        PlanAmountRow(title: "Quanto faltaria na data da meta", value: Decimal(gap), hidden: store.hideValues)
+                    }
+                    if let required = projection.requiredAtGoal {
+                        PlanAmountRow(title: "Capital necessário na data", value: Decimal(required), hidden: store.hideValues)
+                    }
+                    if !projection.issues.isEmpty {
+                        Text("Projeção parcial · há dados a conferir").font(.footnote).foregroundStyle(Theme.amber)
+                    }
+                } else if store.isCalculatingStrategicPlan {
+                    ProgressView("Calculando seu plano…")
+                } else { Text("Configure e confirme seu plano de renda para acompanhar a meta.") }
 
-                ForEach(store.portfolio.wealthState.properties) { property in
-                    let flows=store.portfolio.wealthState.entries.filter{$0.propertyID==property.id && $0.recurring && $0.date<=Date() && ($0.endDate == nil || $0.endDate!>=Date())}
+                ForEach(portfolio.wealthState.properties) { property in
+                    let flows = propertyFlows[property.id] ?? []
                     let net=flows.map{$0.monthlyAmount*($0.isExpense ? -1:1)}.reduce(Decimal.zero,+)
                     if net<0 {Label("\(property.name): custo recorrente líquido de \(FinancialFormat.money(-net)) por mês",systemImage:"exclamationmark.circle").foregroundStyle(Theme.amber).font(.subheadline)}
                 }
@@ -67,7 +89,7 @@ struct RadarView: View {
                 Spacer(minLength: 0)
             }.padding(20).foregroundStyle(.white).background(Theme.hero, in: RoundedRectangle(cornerRadius: 23))
             Card {
-                ForEach(insights.sorted { $0.priority.rawValue < $1.priority.rawValue }) { insight in
+                ForEach(insights) { insight in
                     HStack(alignment: .top, spacing: 12) {
                         Image(systemName: insight.icon).font(.subheadline.weight(.semibold))
                             .foregroundStyle(insight.priority == .attention ? Theme.amber : Theme.blue)
@@ -77,35 +99,35 @@ struct RadarView: View {
                             Text(insight.detail).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                         }
                     }.padding(.vertical, 5)
-                    if insight.id != insights.sorted(by: { $0.priority.rawValue < $1.priority.rawValue }).last?.id { Divider() }
+                    if insight.id != insights.last?.id { Divider() }
                 }
             }
             Button { selection = .plans } label: {
                 HStack {
                     Label("Meus planos", systemImage: "checklist").font(.subheadline.weight(.semibold))
-                    Spacer(); Text("\(pending) em aberto").font(.caption); Image(systemName: "chevron.right").font(.caption2)
+                    Spacer(); Text("\(pendingCount(portfolio)) em aberto").font(.caption); Image(systemName: "chevron.right").font(.caption2)
                 }.padding(20).foregroundStyle(Theme.blue).background(.white, in: RoundedRectangle(cornerRadius: 20))
             }.buttonStyle(.plain).accessibilityIdentifier("radar-open-plans")
             Text("Sinais calculados com seus dados. Revise a referência e confirme a execução na corretora.").font(.caption).foregroundStyle(Theme.muted)
         }
     }
-    private var plans: some View {
+    private func plans(_ portfolio: Portfolio) -> some View {
         VStack(alignment: .leading, spacing: 18) {
-            SectionHeading(title: "Do plano à confirmação", caption: "\(pending) em aberto · acompanhe cada etapa")
+            SectionHeading(title: "Do plano à confirmação", caption: "\(pendingCount(portfolio)) em aberto · acompanhe cada etapa")
             PrimaryButton(title: "Planejar operação", icon: "plus") { showPlan = true }
-            if store.portfolio.orders.isEmpty {
+            if portfolio.orders.isEmpty {
                 Card {
                     Label("Tudo começa com um plano", systemImage: "checklist").font(.headline)
                     Text("Registre uma intenção e acompanhe o status depois de conferir a execução na corretora.").font(.subheadline).foregroundStyle(Theme.muted)
                 }
             }
-            ForEach(store.portfolio.orders) { order in orderCard(order) }
+            ForEach(portfolio.orders) { order in orderCard(order) }
         }.accessibilityIdentifier("radar-plans-section")
     }
-    private var allocation: some View {
+    private func allocation(_ portfolio: Portfolio) -> some View {
         Card {
             SectionHeading(title: "Atual versus desejado", caption: "Metas pessoais · valores em reais e pontos percentuais")
-            ForEach(RadarEngine.allocation(store.portfolio).filter { $0.value > 0 || $0.targetPercent > 0 }) { row in
+            ForEach(RadarEngine.allocation(portfolio).filter { $0.value > 0 || $0.targetPercent > 0 }) { row in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack { Label(row.assetClass.title, systemImage: row.assetClass.icon).font(.subheadline.bold()); Spacer(); Text("\(FinancialFormat.number(row.currentPercent))% / \(FinancialFormat.number(row.targetPercent))%").font(.caption.monospacedDigit()) }
                     GeometryReader { proxy in

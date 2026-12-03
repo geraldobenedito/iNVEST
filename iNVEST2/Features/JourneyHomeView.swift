@@ -1,11 +1,11 @@
 import SwiftUI
-import Charts
 import InvestCore
 
 struct JourneyHomeView:View {
     @Environment(InvestStore.self) private var store
     @Environment(AppRouter.self) private var router
     @State private var period=0
+    @State private var selectedProjectionDate: Date?
     var body:some View {
         Screen {
             if let d=store.journey {
@@ -27,25 +27,32 @@ struct JourneyHomeView:View {
                         Button("Ver patrimônio da família") {store.familyScope = .family}.buttonStyle(ActionSurfaceStyle())
                     }
                 }
-                incomeCard(d)
-                productiveCard(d)
-                if let report=d.projection {
+                if d.wealth.assets.isEmpty && store.selectedPersonName == nil {
                     Card {
-                        SectionHeading(title:"Seu plano de renda",caption:store.canonicalPortfolio.family==nil ? "O caminho até sua meta":"Uma meta para toda a família")
-                        Text("Meta: \(FinancialFormat.money(report.incomeGoal)) / mês").font(.headline).moneyPrivacy(store.hideValues)
-                        Text("\(FinancialFormat.number(Decimal(report.progress*100)))% do capital construído").font(.subheadline).moneyPrivacy(store.hideValues).accessibilityIdentifier("goal-progress")
-                        ProgressView(value:min(1,report.progress)).tint(Theme.blue).moneyPrivacy(store.hideValues)
-                        Text("Capital necessário na data: \(FinancialFormat.money(Decimal(report.requiredAtGoal)))").font(.subheadline).moneyPrivacy(store.hideValues).accessibilityIdentifier("goal-required")
-                        Text("Faltam \(FinancialFormat.money(Decimal(report.gapNow))) · data escolhida: \(report.desiredDate.formatted(date:.abbreviated,time:.omitted))").font(.caption).moneyPrivacy(store.hideValues)
-                        Button("Ver meu plano e próximos passos") {router.tab = .lifePlan}.buttonStyle(ActionSurfaceStyle())
-                    }
-                } else {
-                    Card {
-                        let hasPlan=store.canonicalPortfolio.wealthState.plan != nil
-                        SectionHeading(title:hasPlan ? "Seu plano está salvo":"Qual renda você quer construir?",caption:hasPlan ? "Complete a revisão para calcular o caminho":"Descubra a renda necessária para seu padrão de vida")
-                        Button(hasPlan ? "Concluir revisão do plano":"Definir minha renda futura") {router.open(.planEditor,in:.lifePlan)}.buttonStyle(ActionSurfaceStyle())
+                        SectionHeading(title: "Comece seu patrimônio", caption: "Traga seus investimentos ou planeje o primeiro aporte.")
+                        Button("Já tenho investimentos") { router.showImport = true }.buttonStyle(ActionSurfaceStyle())
+                        Button("Quero construir patrimônio") { router.open(.retirementReserve, in: .lifePlan) }
+                            .buttonStyle(ActionSurfaceStyle())
                     }
                 }
+                Card {
+                    SectionHeading(title: "Dinheiro que entra", caption: "Recebido e próximos pagamentos")
+                    if d.income.monthComplete || d.income.month != 0 || d.income.costs != 0 {
+                        PlanAmountRow(title: "Renda líquida recebida no mês", value: d.income.month - d.income.costs,
+                                      hidden: store.hideValues)
+                    } else {
+                        Text("Recebimentos do mês a conferir").font(.caption)
+                    }
+                    if let estimate = store.financialCalendar?.next90Days {
+                        PlanAmountRow(title: "Líquido previsto em 90 dias", value: estimate, hidden: store.hideValues)
+                    }
+                    NavigationLink(value: JourneyRoute.incomeCalendar) {
+                        Label("Ver calendário de renda", systemImage: "calendar")
+                    }.buttonStyle(ActionSurfaceStyle())
+                }
+                planCard
+                incomeCard(d)
+                productiveCard(d)
                 Card {
                     SectionHeading(title:"Próximos passos",caption:store.canonicalPortfolio.family==nil ? "Seu caminho até a renda futura":"Compromissos do plano familiar")
                     Picker("Horizonte",selection:$period) {Text("Este mês").tag(0);Text("Este ano").tag(1);Text("Próximos anos").tag(2)}.pickerStyle(.segmented)
@@ -54,25 +61,88 @@ struct JourneyHomeView:View {
                         ForEach(Array(d.actions.prefix(3))) {action in
                             VStack(alignment:.leading,spacing:6) {Text(action.title).font(.subheadline.bold()).moneyPrivacy(store.hideValues);Text(action.detail).font(.caption).foregroundStyle(Theme.muted).moneyPrivacy(store.hideValues);Button(action.button) {router.action(action.destination)}.buttonStyle(ActionSurfaceStyle())}
                         }
-                        if d.actions.isEmpty {Text("Nenhuma pendência identificada com os dados disponíveis.").font(.subheadline)}
+                        if d.actions.isEmpty && store.strategicPlan?.firstShortfall == nil {
+                            Text("Nenhuma pendência identificada com os dados disponíveis.").font(.subheadline)
+                        }
+                        if let first = store.strategicPlan?.firstShortfall {
+                            Text("Na projeção, parte da renda fica sem cobertura a partir de " + planMonthTitle(first) + ".")
+                                .font(.subheadline)
+                            Button("Ver opções para o plano") { router.tab = .lifePlan }.buttonStyle(ActionSurfaceStyle())
+                        }
                     } else if period==1 {
                         Text("Aportes do ano: \(FinancialFormat.money(d.yearContribution)) / \(FinancialFormat.money(d.yearTarget))").font(.headline).moneyPrivacy(store.hideValues)
-                        if let point=d.projection?.monthlyPoints.first(where:{JourneyEngine.calendar.component(.year,from:$0.date)>JourneyEngine.calendar.component(.year,from:d.now)}) {Text("Capital esperado na virada do ano: \(FinancialFormat.money(Decimal(point.capital)))").moneyPrivacy(store.hideValues)}
+                        let year = JourneyEngine.calendar.component(.year, from: d.now)
+                        if let point = store.strategicPlan?.periods.last(where: { JourneyEngine.calendar.component(.year, from: $0.date) == year }) {
+                            PlanAmountRow(title: "Capital disponível no fim do ano", value: Decimal(point.closingAvailable), hidden: store.hideValues)
+                        }
                         Button("Revisar aportes e retiradas") {router.open(.contributions,in:.lifePlan)}.buttonStyle(ActionSurfaceStyle())
                     } else {
-                        if let report=d.projection {ForEach(Array(report.points.filter{$0.date>d.now && $0.date<=report.desiredDate}.prefix(3))) {point in
-                            JourneyMilestone(point:point)
-                        }} else {Text("Configure o plano para ver os marcos anuais.")}
-                        Button("Ver todos os marcos") {router.tab = .lifePlan}.buttonStyle(ActionSurfaceStyle())
+                        if let report = store.strategicPlan {
+                            let years = report.periods.filter { $0.date > report.referenceDate && JourneyEngine.calendar.component(.month, from: $0.date) == 12 }
+                            ForEach(Array(years.prefix(3))) { point in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(planMonthTitle(point.date)).font(.subheadline.bold())
+                                    PlanAmountRow(title: "Capital disponível", value: Decimal(point.closingAvailable), hidden: store.hideValues)
+                                    PlanAmountRow(title: "Renda recorrente por mês", value: Decimal(point.recurringIncome), hidden: store.hideValues)
+                                }
+                            }
+                        } else { Text("Configure o plano para ver os marcos anuais.") }
+                        Button("Ver todos os marcos") { router.tab = .lifePlan }.buttonStyle(ActionSurfaceStyle())
                     }
                 }
-                if let report=d.projection {
-                    Card {SectionHeading(title:"Evolução do plano",caption:"Capital financeiro · reais de hoje");JourneyChart(report:report,baseline:d.baseline,throughGoal:true);Button("Abrir meu plano") {router.tab = .lifePlan}.buttonStyle(ActionSurfaceStyle())}
+                if let report = store.strategicPlan {
+                    Card {
+                        SectionHeading(title: "Evolução do plano", caption: "Capital disponível · reais de hoje")
+                        if store.hideValues {
+                            Label("Gráfico oculto", systemImage: "lock").font(.subheadline).foregroundStyle(Theme.muted)
+                        } else {
+                            StrategicPlanChart(report: report, metric: .available,
+                                               selection: selectedProjectionDate.flatMap { report.period(in: $0) },
+                                               pickedDate: $selectedProjectionDate)
+                        }
+                        Button("Abrir meu plano") { router.tab = .lifePlan }.buttonStyle(ActionSurfaceStyle())
+                    }
                 }
                 HStack {Button {router.open(.market)} label:{Label("Mercado",systemImage:"globe")}.buttonStyle(.bordered);Spacer();Button {router.tab = .radar} label:{Label("Radar",systemImage:"dot.radiowaves.left.and.right")}.buttonStyle(.bordered)}
             } else {ProgressView("Organizando seu patrimônio…").frame(maxWidth:.infinity)}
         }.navigationTitle("Início").navigationBarTitleDisplayMode(.inline)
     }
+    @ViewBuilder private var planCard: some View {
+        if let report = store.strategicPlan {
+            Card {
+                SectionHeading(title: "Seu plano de renda", caption: planMonthTitle(report.goalDate))
+                PlanAmountRow(title: "Meta por mês", value: report.incomeGoal, hidden: store.hideValues)
+                if let goal = report.goalPeriod {
+                    let cash = goal.recurringIncome + (goal.scheduledPrincipal ?? 0) + goal.support
+                    PlanAmountRow(title: "Cobertura mensal projetada na meta",
+                                  value: min(report.incomeGoal, Decimal(max(0, cash))), hidden: store.hideValues)
+                }
+                Label(!report.issues.isEmpty ? "Dados a conferir" : report.isOnTrack ? "No caminho" : "Precisa de ajuste",
+                      systemImage: report.isOnTrack ? "checkmark.circle" : "exclamationmark.circle")
+                    .font(.subheadline.weight(.semibold)).accessibilityIdentifier("goal-progress")
+                if let required = report.requiredAtGoal {
+                    PlanAmountRow(title: "Capital necessário na data", value: Decimal(required),
+                                  hidden: store.hideValues, identifier: "goal-required")
+                }
+                if let gap = report.gapAtGoal, gap > 0 {
+                    PlanAmountRow(title: "Quanto faltaria na data", value: Decimal(gap), hidden: store.hideValues)
+                }
+                Button("Ver meu plano e próximos passos") { router.tab = .lifePlan }.buttonStyle(ActionSurfaceStyle())
+            }
+        } else if store.isCalculatingStrategicPlan {
+            Card { ProgressView("Calculando seu plano…") }
+        } else {
+            Card {
+                let hasPlan = store.planningPortfolio.wealthState.plan != nil
+                SectionHeading(title: hasPlan ? "Seu plano está salvo" : "Qual renda você quer construir?",
+                               caption: hasPlan ? "Complete a revisão para calcular o caminho" : "Descubra a renda necessária para seu padrão de vida")
+                Button(hasPlan ? "Concluir revisão do plano" : "Definir minha renda futura") {
+                    router.open(.planEditor, in: .lifePlan)
+                }.buttonStyle(ActionSurfaceStyle())
+            }
+        }
+    }
+
     private func valuationDates(_ d:JourneyDashboard)->String {
         let dates=d.wealth.assets.compactMap(\.asOf)
         guard let first=dates.min(),let last=dates.max() else{return "Sem data de avaliação confirmada"}
@@ -127,40 +197,4 @@ struct JourneyHomeView:View {
             Spacer();Image(systemName:"chevron.right").font(.caption).foregroundStyle(Theme.muted)
         }.frame(minHeight:54).padding(.horizontal,12).padding(.vertical,6).background(Theme.ice.opacity(0.45),in:RoundedRectangle(cornerRadius:14)).overlay {RoundedRectangle(cornerRadius:14).strokeBorder(Theme.border)}.contentShape(Rectangle())}.buttonStyle(.plain)
     }
-}
-
-struct JourneyGoalSummary:View {
-    @Environment(InvestStore.self) private var store
-    let report:JourneyProjection
-    var compact=false
-    var body:some View {
-        VStack(alignment:.leading,spacing:10) {
-            Divider().overlay(.white.opacity(0.2))
-            Text("\(store.canonicalPortfolio.family==nil ? "Meta":"Meta da família"): \(FinancialFormat.money(report.incomeGoal))/mês").font(.headline).moneyPrivacy(store.hideValues)
-            Text("\(FinancialFormat.number(Decimal(report.progress*100)))% construído · \(report.desiredDate.formatted(.dateTime.month(.abbreviated).year()))").font(.caption).moneyPrivacy(store.hideValues).accessibilityIdentifier("goal-progress")
-            ProgressView(value:min(1,report.progress)).tint(Theme.cyan).moneyPrivacy(store.hideValues)
-            Text("Capital necessário na data: \(FinancialFormat.money(Decimal(report.requiredAtGoal)))").font(.subheadline).moneyPrivacy(store.hideValues).accessibilityIdentifier("goal-required")
-            Text("Capital financeiro hoje: \(FinancialFormat.money(Decimal(report.capitalNow))) · faltam \(FinancialFormat.money(Decimal(report.gapNow)))").font(.caption).moneyPrivacy(store.hideValues)
-            if report.capitalPartial {Text("Cenário parcial: há dados de patrimônio ou caixa pendentes.").font(.caption)}
-        }
-    }
-}
-struct JourneyChart:View {
-    @Environment(InvestStore.self) private var store
-    let report:JourneyProjection
-    let baseline:PlanBaseline?
-    var throughGoal=false
-    private var limit:Date {throughGoal ? report.desiredDate:report.monthlyPoints.last?.date ?? report.desiredDate}
-    var body:some View {
-        Chart {
-            ForEach(report.points.filter{$0.date<=limit}) {p in LineMark(x:.value("Data",p.date),y:.value("Capital",max(0,p.capital)),series:.value("Série","Cenário atual")).foregroundStyle(by:.value("Série","Cenário atual"))}
-            ForEach(baseline?.points.filter{$0.date<=limit} ?? []) {p in LineMark(x:.value("Data",p.date),y:.value("Capital",max(0,p.capital)),series:.value("Série","Plano salvo")).foregroundStyle(by:.value("Série","Plano salvo")).lineStyle(StrokeStyle(lineWidth:2,dash:[5,4]))}
-            RuleMark(x:.value("Meta",report.desiredDate)).foregroundStyle(Theme.muted.opacity(0.5))
-        }.chartForegroundStyleScale(["Cenário atual":Theme.blue,"Plano salvo":Color.gray]).chartYAxis {AxisMarks {value in AxisGridLine();AxisValueLabel {if let number=value.as(Double.self) {Text(number,format:.number.notation(.compactName)).font(.caption2)}}}}.frame(height:180).moneyPrivacy(store.hideValues)
-    }
-}
-struct JourneyMilestone:View {
-    @Environment(InvestStore.self) private var store
-    let point:JourneyPoint
-    var body:some View {VStack(alignment:.leading,spacing:4) {Text(point.date.formatted(.dateTime.month(.abbreviated).year())).font(.subheadline.bold());Text("Capital: \(FinancialFormat.money(Decimal(point.capital))) · capacidade de renda: \(FinancialFormat.money(Decimal(max(0,point.incomeCapacity))))/mês").font(.caption).moneyPrivacy(store.hideValues)}}
 }

@@ -32,6 +32,7 @@ public enum ImportJournal {
         let before=FinancialState(p)
         var next=try B3Importer.applying(preview,to:p)
         guard try !same(before,FinancialState(next)) else { return p }
+        PortfolioTimeline.captureImport(preview, before: p, after: &next)
         var state=next.wealthState
         state.journal.append(.init(id: UUID().uuidString, name: preview.filename, date: Date(), observedMovements: preview.movements.map(\.id), before: before, after: FinancialState(next)))
         next.wealthState=state; return next

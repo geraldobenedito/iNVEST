@@ -10,10 +10,11 @@ public enum LegacyMigration {
         }
         defer { sqlite3_close(db) }
         let sql = """
+        with latest as (select codigo, max(id) as id from cotacoes group by codigo)
         select compras.id, compras.papel, compras.valor, compras.quantidade, compras.taxas,
                cotacoes.nome, cotacoes.ultimo, cotacoes.data
-        from compras left join cotacoes on compras.papel = cotacoes.codigo
-          and cotacoes.id in (select max(id) from cotacoes group by codigo)
+        from compras left join latest on compras.papel = latest.codigo
+        left join cotacoes on cotacoes.id = latest.id
         order by compras.id
         """
         var statement: OpaquePointer?

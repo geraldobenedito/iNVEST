@@ -65,7 +65,7 @@ public enum FamilyError: LocalizedError {
     case .invalidIdentity: "Este espaço pertence a outra conta iCloud. Reconecte a conta correta."
     }}
 }
-public enum FamilyScope: Equatable, Sendable {case family, person(String)}
+public enum FamilyScope: Hashable, Sendable {case family, person(String)}
 public enum FamilyEntityKind: String, Codable, Sendable {
     case position, movement, order, history, imported, property, liability, entry, costEvent, plan, targets, settings, family, ownership, batch, cash, person, assetPolicy, receiptPolicy, incomeCoverage, capitalFlow, planBaseline
 }
@@ -205,6 +205,16 @@ public enum FamilyLedger {
     }
     public static func recovery(_ p:Portfolio, personID:String)->Portfolio {
         var recovered=projection(p,personID:personID)
+        recovered.imports = recovered.imports.map { record in
+            var record = record
+            if var mark = record.wealthMilestone, let balance = mark.members[personID] {
+                mark.individual = balance
+                mark.family = nil
+                mark.members = [:]
+                record.wealthMilestone = mark
+            } else { record.wealthMilestone = nil }
+            return record
+        }
         recovered.family=nil;recovered.familyBatches=nil;recovered.familyCash=nil;var w=recovered.wealthState;w.plan=nil;w.journal=[];let propertyIDs=Set(w.properties.map(\.id))
         w.liabilities=w.liabilities.map{ var item=$0;if let id=item.propertyID,!propertyIDs.contains(id) {item.propertyID=nil};return item }
         w.entries=w.entries.map{var item=$0;if let id=item.propertyID,!propertyIDs.contains(id) {item.propertyID=nil};return item}

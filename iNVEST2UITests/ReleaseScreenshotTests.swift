@@ -5,7 +5,7 @@ final class ReleaseScreenshotTests: XCTestCase {
 
     @MainActor func testCaptureAppStoreScreens() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-testing", "--demo", "--disable-market-network", "--plan-demo"]
+        app.launchArguments = XCUIApplication.unlockedTestArguments + ["--ui-testing", "--demo", "--disable-market-network", "--plan-demo"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Início"].waitForExistence(timeout:10))
         XCTAssertTrue(app.staticTexts["home-net-worth"].waitForExistence(timeout:10))

@@ -23,6 +23,37 @@ struct FamilyInvitation:Identifiable {let id=UUID();let metadata:CKShare.Metadat
     }
 }
 @MainActor final class InvestFamilySceneDelegate:NSObject,UIWindowSceneDelegate {
+    private var privacyCovers: [UIView] = []
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        guard AppAccessLock.shared.isEnabled, let windowScene = scene as? UIWindowScene else { return }
+        // Cover presented sheets as well as the root view before the system takes a snapshot.
+        for window in windowScene.windows where !window.isHidden {
+            let cover = UIView(frame: window.bounds)
+            cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            cover.backgroundColor = UIColor(Theme.background)
+            window.addSubview(cover)
+            privacyCovers.append(cover)
+        }
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        AppAccessLock.shared.didEnterBackground()
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        removePrivacyCovers()
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        removePrivacyCovers()
+    }
+
+    private func removePrivacyCovers() {
+        privacyCovers.forEach { $0.removeFromSuperview() }
+        privacyCovers.removeAll()
+    }
+
     func scene(_ scene:UIScene,willConnectTo session:UISceneSession,options connectionOptions:UIScene.ConnectionOptions) {
         if let metadata=connectionOptions.cloudKitShareMetadata {FamilyInvitationRouter.shared.receive(metadata)}
     }

@@ -29,6 +29,9 @@ struct IncomeView:View {
     var body:some View {
         Screen {
             PageHeading(eyebrow:"Recebimentos",title:"Sua renda, no tempo.",subtitle:"Ano, mês e cada item do seu extrato.")
+            NavigationLink(value: JourneyRoute.incomeCalendar) {
+                Label("Calendário de pagamentos", systemImage: "calendar")
+            }.buttonStyle(ActionSurfaceStyle())
             Card {
                 Text(store.incomeTitle).font(.headline)
                 if let d=store.journey {
@@ -113,6 +116,7 @@ struct IncomeView:View {
         let receipts = dashboard.receipts.filter {
             $0.received && !$0.isExpense && $0.nature == .passive && $0.date >= month && $0.date <= dashboard.now
         }
+        let receiptsByAsset = Dictionary(grouping: receipts, by: \.assetID)
         if properties.isEmpty {
             Text("Cadastre um imóvel com a finalidade Aluguel para acompanhar sua locação aqui.")
                 .font(.subheadline).foregroundStyle(Theme.muted)
@@ -122,7 +126,7 @@ struct IncomeView:View {
             ForEach(properties) { property in
                 Divider()
                 let key = "property:" + property.id.uuidString
-                let received = receipts.filter { $0.assetID == key }.compactMap(\.amount)
+                let received = (receiptsByAsset[key] ?? []).compactMap(\.amount)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(property.name).font(.subheadline.bold())
                     Text(leaseStatus(property, on: day)).font(.caption).foregroundStyle(Theme.muted)
@@ -391,24 +395,65 @@ struct IncomeMonthView:View {
     @Environment(InvestStore.self) private var store
     @AppStorage("income.showRentals") private var showRentals = true
     let month:Date
-    private var rows:[IncomeReceipt] {(store.journey?.receipts ?? []).filter{$0.received && JourneyEngine.monthStart($0.date)==JourneyEngine.monthStart(month)}}
-    private var summary:IncomeSummary {
-        let end=JourneyEngine.calendar.date(byAdding:.month,value:1,to:JourneyEngine.monthStart(month))!.addingTimeInterval(-1)
-        return JourneyEngine.income(store.canonicalPortfolio,scope:store.familyScope,now:min(Date(),end))
+    @State private var prepared: MonthData?
+
+    private struct MonthInput: Equatable, Sendable {
+        let month: Date
+        let revision: Int
+        let scope: FamilyScope
+        let dashboardTime: Date
     }
+
+    private struct MonthData: Sendable {
+        let input: MonthInput
+        let rows: [IncomeReceipt]
+        let summary: IncomeSummary
+        let rentEstimate: Decimal?
+    }
+
     var body:some View {
+        let input = store.journey.map {
+            MonthInput(month: JourneyEngine.monthStart(month), revision: store.portfolioRevision,
+                       scope: store.familyScope, dashboardTime: $0.now)
+        }
         List {
-            Section {Text("Renda passiva conhecida: \(summary.month==0 && !summary.monthComplete ? "A conferir":FinancialFormat.money(summary.month))").moneyPrivacy(store.hideValues);Text("Custos pagos: \(summary.costs==0 && !summary.monthComplete ? "A conferir":FinancialFormat.money(summary.costs))").moneyPrivacy(store.hideValues);Text("Totais dos registros disponíveis. Meses sem cobertura confirmada não equivalem a renda zero.").font(.caption)}
-            if showRentals {
-                let estimate = JourneyEngine.contractRentByMonth(store.portfolio.wealthState.properties, now: Date())[JourneyEngine.monthStart(month)]
-                if estimate != nil || rows.contains(where: { $0.isRentalReceipt && $0.amount != nil && $0.date <= Date() }) {
+            if let prepared, prepared.input == input {
+                let summary = prepared.summary
+                Section {
+                    Text("Renda passiva conhecida: \(summary.month == 0 && !summary.monthComplete ? "A conferir" : FinancialFormat.money(summary.month))").moneyPrivacy(store.hideValues)
+                    Text("Custos pagos: \(summary.costs == 0 && !summary.monthComplete ? "A conferir" : FinancialFormat.money(summary.costs))").moneyPrivacy(store.hideValues)
+                    Text("Totais dos registros disponíveis. Meses sem cobertura confirmada não equivalem a renda zero.").font(.caption)
+                }
+                if showRentals && (prepared.rentEstimate != nil || prepared.rows.contains { $0.isRentalReceipt && $0.amount != nil && $0.date <= prepared.input.dashboardTime }) {
                     Section("Aluguéis de imóveis") {
-                        RentalHistoryCaption(receipts: rows.filter { $0.date <= Date() }, estimate: estimate, hidden: store.hideValues)
+                        RentalHistoryCaption(receipts: prepared.rows.filter { $0.date <= prepared.input.dashboardTime }, estimate: prepared.rentEstimate, hidden: store.hideValues)
                     }
                 }
+                Section("Itens recebidos ou pagos") {
+                    ForEach(prepared.rows) { receipt in
+                        NavigationLink(value: JourneyRoute.receipt(receipt.id)) { ReceiptRow(receipt: receipt) }
+                    }
+                    if prepared.rows.isEmpty { Text("Nenhum registro neste mês. Confira a cobertura do extrato.") }
+                }
+            } else {
+                ProgressView("Carregando os registros do mês…")
             }
-            Section("Itens recebidos ou pagos") {ForEach(rows) {receipt in NavigationLink(value:JourneyRoute.receipt(receipt.id)) {ReceiptRow(receipt:receipt)}};if rows.isEmpty {Text("Nenhum registro neste mês. Confira a cobertura do extrato.")}}
-        }.navigationTitle(month.formatted(.dateTime.month(.wide).year()))
+        }.navigationTitle(month.formatted(.dateTime.month(.wide).year())).task(id: input) {
+            guard let input, let dashboard = store.journey, prepared?.input != input else { return }
+            let portfolio = store.canonicalPortfolio
+            let data = await Task.detached(priority: .userInitiated) {
+                let calendar = JourneyEngine.calendar
+                let nextMonth = calendar.date(byAdding: .month, value: 1, to: input.month)!
+                let rows = dashboard.receipts.filter { $0.received && $0.date >= input.month && $0.date < nextMonth }
+                let summary = JourneyEngine.income(portfolio, scope: input.scope,
+                                                   now: min(input.dashboardTime, nextMonth.addingTimeInterval(-1)))
+                let properties = JourneyEngine.scoped(portfolio, input.scope).wealthState.properties
+                let rentEstimate = JourneyEngine.contractRentByMonth(properties, now: input.dashboardTime)[input.month]
+                return MonthData(input: input, rows: rows, summary: summary, rentEstimate: rentEstimate)
+            }.value
+            guard !Task.isCancelled else { return }
+            prepared = data
+        }
     }
 }
 struct ReceiptDetailView:View {

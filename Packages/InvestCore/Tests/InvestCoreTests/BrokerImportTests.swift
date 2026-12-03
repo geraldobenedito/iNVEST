@@ -194,6 +194,51 @@ final class BrokerImportTests:XCTestCase {
         XCTAssertEqual(undone.positions.first{$0.id==original.positions[0].id},original.positions[0])
         XCTAssertEqual(undone.positions.count,2);XCTAssertEqual(undone.wealthState.properties.count,1)
     }
+    func testB3AndXPHaveSeparateMilestonesAndUndoRemovesOnlyItsOwn() throws {
+        var base = Portfolio()
+        var property = PropertyAsset()
+        property.value = 50_000
+        base.wealthState.properties = [property]
+        var debt = Liability()
+        debt.balance = 20_000
+        base.wealthState.liabilities = [debt]
+        base.availableCash = 750
+        let b3Portfolio = try apply(b3(account: "demo-001"), base)
+        let xpPortfolio = try apply(xp(), b3Portfolio)
+        let reloaded = try JSONDecoder().decode(Portfolio.self, from: JSONEncoder().encode(xpPortfolio))
+        let events = PortfolioTimeline.importPoints(in: reloaded, scope: .family)
+        XCTAssertEqual(events.map { $0.snapshot.source }, ["B3 · Posições", "XP Investimentos · Posições"])
+        XCTAssertEqual(events.map { $0.snapshot.total }, [b3Portfolio.total + 30_750, xpPortfolio.total + 30_750])
+        XCTAssertEqual(events.map(\.statementDate), [date, date])
+        XCTAssertEqual(Set(events.map(\.id)).count, 2)
+        XCTAssertTrue(MarketClient.brazilCalendar.isDate(events[0].snapshot.date, inSameDayAs: events[1].snapshot.date))
+
+        let daily = ValuationSnapshot(date: events[1].snapshot.date.addingTimeInterval(0.1), total: events[1].snapshot.total,
+                                      source: "Patrimônio registrado", isPartial: events[1].snapshot.isPartial)
+        XCTAssertEqual(PortfolioTimeline.combining([daily], with: events).count, 2)
+        let undone = try ImportJournal.undo(try XCTUnwrap(reloaded.wealthState.journal.last?.id), in: reloaded)
+        XCTAssertEqual(PortfolioTimeline.importPoints(in: undone, scope: .family).map(\.id), [events[0].id])
+    }
+
+    func testMovementMilestoneKeepsTheLastValuationAndSkipsDuplicateTrades() throws {
+        let base = try apply(b3(account: "demo-001"))
+        var preview = ImportPreview(fingerprint: "trades", filename: "trades.csv", positions: [], movements: [
+            .init(date: date, symbol: "TEST3", institution: "XP", kind: .sell, description: "Venda", quantity: 1, amount: 24)
+        ], warnings: [], sheets: [], asOf: date, isPosition: false)
+        let after = try ImportJournal.apply(preview, to: base)
+        let event = try XCTUnwrap(PortfolioTimeline.importPoints(in: after, scope: .family).last)
+        XCTAssertEqual(event.snapshot.source, "B3 · Movimentações")
+        XCTAssertEqual(event.snapshot.total, base.total)
+        XCTAssertNil(event.statementDate)
+        preview.fingerprint = "overlap"
+        let overlap = try ImportJournal.apply(preview, to: after)
+        XCTAssertEqual(PortfolioTimeline.importPoints(in: overlap, scope: .family).count, 2)
+        preview.fingerprint = "settlement"
+        preview.movements = [.init(date: date, symbol: "TEST3", institution: "XP", kind: .transfer,
+                                   description: "Transferência - Liquidação", quantity: 1, amount: 30)]
+        let settlement = try ImportJournal.apply(preview, to: overlap)
+        XCTAssertEqual(PortfolioTimeline.importPoints(in: settlement, scope: .family).count, 3)
+    }
     func testJointHoldingImportRequiresIntegralConfirmationAndNeverMultipliesShares()throws {
         let a=FamilyPerson(id:"a",name:"Ana",cloudUserID:"a"),b=FamilyPerson(id:"b",name:"Bruno",cloudUserID:"b")
         var base=try apply(xp());base.family=FamilyMetadata(id:"family",name:"Demo",principal:a);base.family?.people.append(b)
@@ -213,11 +258,22 @@ final class BrokerImportTests:XCTestCase {
         XCTAssertEqual(FamilyLedger.projection(updated,personID:"a").positions.first{$0.id==stock.id}?.marketValue,90)
         XCTAssertEqual(FamilyLedger.projection(updated,personID:"b").positions.first{$0.id==stock.id}?.marketValue,210)
         XCTAssertEqual(updated.family?.assignments["position:"+stock.id],base.family?.assignments["position:"+stock.id])
+        let personEvents = PortfolioTimeline.importPoints(in: updated, scope: .person("b"))
+        XCTAssertEqual(personEvents.last?.snapshot.total, 210)
+        XCTAssertEqual(personEvents.last?.previousAmount, (stock.currentValue ?? 0) * 70 / 100)
+        let familyEvent = PortfolioTimeline.importPoints(in: updated, scope: .family).last
+        XCTAssertEqual(familyEvent?.snapshot.total, updated.total)
+        XCTAssertEqual(familyEvent?.previousAmount, base.total)
+        let recovery = FamilyLedger.recovery(updated, personID: "a")
+        let recoveredRecord = try XCTUnwrap(recovery.imports.first { $0.id == incoming.fingerprint })
+        XCTAssertNil(recoveredRecord.wealthMilestone?.family)
+        XCTAssertTrue(recoveredRecord.wealthMilestone?.members.isEmpty == true)
         XCTAssertThrowsError(try FamilyImport.apply(incoming,to:base,personID:"b"))
         var edited=updated;let index=edited.positions.firstIndex{$0.id==stock.id}!;edited.positions[index].marketValue=999
         XCTAssertEqual(try FamilyImport.apply(incoming,to:edited,personID:"a").positions[index].marketValue,999)
         let undone=try FamilyUndo.preview("owner-a-joint-update",in:updated)
         XCTAssertEqual(undone.positions.first{$0.id==stock.id},stock)
+        XCTAssertTrue(PortfolioTimeline.importPoints(in: undone, scope: .person("b")).isEmpty)
     }
     func testFamilyReconciliationIsOwnerScopedAndUndoKeepsOtherAdult()throws {
         let a=FamilyPerson(id:"a",name:"Ana",cloudUserID:"a"),b=FamilyPerson(id:"b",name:"Bruno",cloudUserID:"b")

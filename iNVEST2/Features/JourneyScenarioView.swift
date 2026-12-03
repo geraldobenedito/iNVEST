@@ -5,7 +5,7 @@ struct JourneyScenarioView:View {
     @Environment(InvestStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var draft=Portfolio()
-    @State private var result:JourneyProjection?
+    @State private var result:StrategicPlanReport?
     @State private var adopted=false
     @State private var baseFingerprint=""
     @State private var calculation:Task<Void,Never>?
@@ -31,11 +31,18 @@ struct JourneyScenarioView:View {
             }
             Section("Resultado do cenário") {
                 if let result {
-                    Text("Capital necessário: \(FinancialFormat.money(Decimal(result.requiredAtGoal)))").moneyPrivacy(store.hideValues)
-                    Text("Projetado: \(FinancialFormat.money(Decimal(result.projectedAtGoal)))").moneyPrivacy(store.hideValues)
-                    Text("Reforço mensal: \(FinancialFormat.money(Decimal(result.additionalMonthly)))").moneyPrivacy(store.hideValues)
-                    Text(result.estimatedDate.map{"Primeira data viável: \($0.formatted(date:.abbreviated,time:.omitted))"} ?? "Meta não alcançada no horizonte.")
-                    Text("Data desejada: \(result.desiredDate.formatted(date:.abbreviated,time:.omitted))")
+                    if let required = result.requiredAtGoal {
+                        PlanAmountRow(title: "Capital necessário na data", value: Decimal(required), hidden: store.hideValues)
+                    }
+                    if let row = result.goalPeriod {
+                        PlanAmountRow(title: "Capital disponível na data", value: Decimal(row.available), hidden: store.hideValues)
+                    }
+                    if let extra = result.additionalMonthly, extra > 0 {
+                        PlanAmountRow(title: "Aporte adicional por mês", value: Decimal(extra), hidden: store.hideValues)
+                    }
+                    if !result.issues.isEmpty { Text("Projeção parcial · há dados a conferir").font(.footnote).foregroundStyle(Theme.amber) }
+                    Text(result.firstViableDate.map { "Primeira data viável estimada: " + planMonthTitle($0) } ?? "Meta sem cobertura no horizonte projetado.")
+                    Text("Data desejada: " + planMonthTitle(result.goalDate))
                     Button("Adotar cenário") {
                         guard JourneyProjectionEngine.fingerprint(store.canonicalPortfolio)==baseFingerprint else {store.errorMessage="O plano foi alterado enquanto você simulava. Abra uma nova comparação para usar os dados atuais.";return}
                         adopted=store.update {p in
@@ -55,6 +62,12 @@ struct JourneyScenarioView:View {
     private func calculate() {
         result=nil
         revision += 1;let current=revision,p=draft;calculation?.cancel()
-        calculation=Task {let report=await Task.detached{JourneyProjectionEngine.project(p)}.value;guard !Task.isCancelled,current==revision else{return};result=report}
+        calculation = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let report = await buildStrategicPlan(p, now: Date(), retirement: store.retirement.settings)
+            guard !Task.isCancelled, current == revision else { return }
+            result = report
+        }
     }
 }

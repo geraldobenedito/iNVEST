@@ -42,10 +42,24 @@ struct ContributionView:View {
     @State private var amount:Decimal=0
     @State private var kind:CapitalFlowKind = .deposit
     @State private var note=""
-    @State private var source=""
+    @State private var reference: Movement?
+    @State private var showReferences = false
     @State private var confirmed=false
     private var flows:[CapitalFlow] {store.canonicalPortfolio.journeyState.contributions.sorted{$0.date>$1.date}}
+    private var canChooseReference: Bool {
+        store.canonicalPortfolio.family?.people.contains { $0.id == owner && !$0.inactive } ?? true
+    }
+
+    private var currentReference: Movement? {
+        guard let reference else { return nil }
+        let portfolio = store.canonicalPortfolio
+        guard portfolio.family == nil || JourneyEngine.owners(portfolio, key: "movement:" + reference.id).contains(owner) else { return nil }
+        return portfolio.movements.first { $0.id == reference.id && $0.isContributionReference }
+    }
+
     var body:some View {
+        let current = currentReference
+        let referenceIsAvailable = reference == nil || current != nil
         Form {
             Section("Dinheiro novo para o plano") {
                 Text("Compras, vendas, reinvestimentos e transferências de custódia não são aportes. Confirme somente a entrada ou retirada de capital. Transferências entre integrantes não contam como aporte familiar. Este registro acompanha o compromisso; não altera o caixa nem duplica seu patrimônio.").font(.caption)
@@ -54,12 +68,34 @@ struct ContributionView:View {
                 DatePicker("Data",selection:$date,in:...Date(),displayedComponents:.date)
                 MoneyField("Valor confirmado",value:$amount)
                 TextField("Observação",text:$note)
-                let candidates=store.canonicalPortfolio.movements.filter{($0.kind == .transfer || $0.kind == .other) && (owner.isEmpty || JourneyEngine.owners(store.canonicalPortfolio,key:"movement:"+$0.id).contains(owner))}
-                if !candidates.isEmpty {Picker("Referência opcional do extrato",selection:$source) {Text("Registro independente").tag("");ForEach(Array(candidates.prefix(100))) {m in Text("\(m.date.formatted(date:.numeric,time:.omitted)) · \(m.description) · \(m.symbol)").tag(m.id)}}}
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Referência opcional do extrato")
+                    if let reference = current ?? reference {
+                        ContributionReferenceRow(movement: reference, hideValues: store.hideValues)
+                    }
+                    Button {
+                        showReferences = true
+                    } label: {
+                        Label(reference == nil ? "Buscar no extrato" : "Alterar referência", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(ActionSurfaceStyle())
+                    .accessibilityIdentifier("contribution-open-reference")
+                    .disabled(!canChooseReference)
+                    if !canChooseReference {
+                        Text("Selecione o titular para consultar o extrato.").font(.caption).foregroundStyle(.secondary)
+                    } else if !referenceIsAvailable {
+                        Text("Esta referência ficou indisponível. Escolha outro lançamento ou continue sem referência.")
+                            .font(.caption).foregroundStyle(Theme.amber)
+                    }
+                }
                 Toggle("Conferi a origem e confirmei o valor",isOn:$confirmed)
                 Button("Registrar movimento de capital") {
-                    if store.update(ownerID:owner.isEmpty ? nil:owner,{p in p.journeyState.contributions.append(.init(ownerID:p.family==nil ? nil:owner,date:date,amount:amount,kind:kind,sourceMovementID:source.isEmpty ? nil:source,note:note))}) {amount=0;note="";source="";confirmed=false}
-                }.disabled(!confirmed || amount<=0 || (store.canonicalPortfolio.family != nil && owner.isEmpty))
+                    guard reference == nil || currentReference != nil else { return }
+                    if store.update(ownerID: owner.isEmpty ? nil : owner, { p in
+                        p.journeyState.contributions.append(.init(ownerID: p.family == nil ? nil : owner, date: date, amount: amount,
+                                                                  kind: kind, sourceMovementID: reference?.id, note: note))
+                    }) { amount=0;note="";reference=nil;confirmed=false }
+                }.disabled(!confirmed || amount<=0 || !canChooseReference || !referenceIsAvailable)
             }
             Section("Movimentos confirmados · plano familiar ou individual") {
                 ForEach(flows) {flow in
@@ -67,7 +103,14 @@ struct ContributionView:View {
                 }
                 if flows.isEmpty {Text("Nenhum aporte ou retirada confirmado.")}
             }
-        }.navigationTitle("Aportes e retiradas").onAppear {owner=store.editingPersonID ?? ""}
+        }
+        .navigationTitle("Aportes e retiradas")
+        .task { if owner.isEmpty { owner = store.editingPersonID ?? "" } }
+        .onChange(of: owner) { _, _ in reference = nil; confirmed = false }
+        .onChange(of: reference?.id) { _, _ in confirmed = false }
+        .sheet(isPresented: $showReferences) {
+            ContributionReferenceView(ownerID: owner, selection: $reference)
+        }
     }
 }
 struct IncomeCoverageView:View {

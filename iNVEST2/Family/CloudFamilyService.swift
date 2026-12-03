@@ -27,7 +27,11 @@ private struct RecoveryManifest:Codable {var chunks:[String];var hash:String;var
 @MainActor @Observable
 final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
     static let containerIdentifier="iCloud.xiz.iNVEST"
-    private(set) var session:FamilySession?
+    private(set) var session:FamilySession? {
+        didSet { if oldValue != session { settledHead = nil } }
+    }
+    // Set only after the validated remote state has been persisted and delivered with an empty outbox.
+    @ObservationIgnored private var settledHead: (latest: String?, revision: Int)?
     private(set) var identity:String?
     private(set) var isBusy=false
     private(set) var isChangingWorkspace=false
@@ -110,6 +114,25 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         try await cloudRequest { try await db.record(for: id) }
     }
 
+    private func fetchChunks(_ names: [String], in zone: CKRecordZone.ID, from db: CKDatabase,
+                             progress: ((Int, Int) -> Void)? = nil) async throws -> Data {
+        var bytes = Data()
+        let batchSize = CloudChunkUpload.maxRecords
+        for offset in stride(from: 0, to: names.count, by: batchSize) {
+            let end = min(offset + batchSize, names.count)
+            let ids = names[offset..<end].map { CKRecord.ID(recordName: $0, zoneID: zone) }
+            progress?(offset + 1, end)
+            let records = try await cloudRequest { try await db.records(for: ids) }
+            for id in ids {
+                guard let record = try records[id]?.get(),
+                      let data = record.encryptedValues["payload"] as? Data,
+                      data.count < 100_000_000 - bytes.count else { throw FamilySyncIssue.payload }
+                bytes.append(data)
+            }
+        }
+        return bytes
+    }
+
     private var activeDB:CKDatabase {session?.isOwner == true ? container.privateCloudDatabase:container.sharedCloudDatabase}
     private var disabledForTests:Bool {ProcessInfo.processInfo.arguments.contains("--ui-testing")}
 
@@ -135,7 +158,7 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         observer=NotificationCenter.default.addObserver(forName:.CKAccountChanged,object:nil,queue:.main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else{return}
-                self.engines=[:];self.availableRecoveries=[];self.pendingDrafts=[];self.identity=nil
+                self.engines=[:];self.availableRecoveries=[];self.pendingDrafts=[];self.identity=nil;self.settledHead=nil
                 self.retryTask?.cancel();self.retryTask=nil;self.retryNotBefore=nil
                 self.accountLocked=self.session != nil
                 if self.session != nil {await self.resume()}
@@ -147,7 +170,7 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         guard disabledForTests,let family=p.family else{return}
         identity="ui-family-owner";accountLocked=false
         let s=FamilySession(identity:identity!,familyID:family.id,zoneName:"ui-test",zoneOwner:CKCurrentUserDefaultName,rootName:"ui-test",isOwner:true)
-        session=s;try database.set(p,"portfolio",in:s.workspace);try database.set([FamilyOperation](),"outbox",in:s.workspace)
+        session=s;try database.set(p,"portfolio",in:s.workspace);try database.setOutbox([],in:s.workspace)
         status="Família de demonstração · sem envio";onPortfolio?(p)
     }
     func installUITestPendingAdmission() {
@@ -195,7 +218,9 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             guard let s=session,let token=identityToken(),let saved=try database.data("verifiedToken",in:s.identity),token==saved else{throw error}
             identity=s.identity;accountLocked=false;return s.identity
         }
-        if let token=identityToken() {try database.setData(token,"verifiedToken",in:current)}
+        if let token = identityToken(), try database.data("verifiedToken", in: current) != token {
+            try database.setData(token, "verifiedToken", in: current)
+        }
         identity=current
         if let session,session.identity != current {accountLocked=true;status="Outra conta iCloud está ativa";throw FamilyError.invalidIdentity}
         accountLocked=false;return current
@@ -205,7 +230,8 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         isBusy=true;defer{isBusy=false;if remoteRefreshScheduled || ((queuedCount()>0 || admissionPending) && problem==nil && conflict==nil) {scheduleSync()}}
         do {
             phase="identity";_ = try await checkIdentity()
-            if !admissionPending,let session,let p=try database.value(Portfolio.self,"portfolio",in:session.workspace) {onPortfolio?(p)}
+            if settledHead == nil, !admissionPending, let session,
+               let p = try database.value(Portfolio.self, "portfolio", in: session.workspace) { onPortfolio?(p) }
             startEngines()
             if admissionPending {if !waitForRetryWindow() {try await finishAdmission()}} else {try await syncWork()}
         } catch is CancellationError { return }
@@ -221,15 +247,17 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         }
     }
     func queuedCount()->Int {
-        guard let s=session else{return 0};return (try? database.value([FamilyOperation].self,"outbox",in:s.workspace))?.count ?? 0
+        guard let s=session else{return 0};return (try? database.outboxCount(in:s.workspace)) ?? 0
     }
     func enqueue(before:Portfolio,after:Portfolio,label:String,duringTransition:Bool=false) throws {
         guard let s=session,!accountLocked,let actor=after.family?.people.first(where:{$0.cloudUserID==s.identity}) else {throw FamilyError.invalidIdentity}
         guard !isFrozen,(!isChangingWorkspace || duringTransition) else{throw CloudFamilyFailure.frozen}
-        let op=FamilyOperation(before:try FamilyLedger.entities(before),after:try FamilyLedger.entities(after),actorID:actor.id,label:label)
+        let original = try FamilyLedger.entities(before)
+        let op=FamilyOperation(before:original,after:try FamilyLedger.entities(after),actorID:actor.id,label:label)
         guard !op.changes.isEmpty else{return}
-        _ = try op.applying(to:FamilyLedger.entities(before))
+        _ = try op.applying(to:original)
         try database.enqueue(op,portfolio:after,workspace:s.workspace)
+        settledHead = nil
         status="\(queuedCount()) alteração(ões) pendente(s)"
         scheduleSync()
     }
@@ -396,8 +424,8 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             if let previous=try database.value(FamilySession.self,"admissionPreviousSession",in:s.workspace) {
                 let pending=try database.value([FamilyOperation].self,"outbox",in:previous.workspace) ?? []
                 let current=try database.value(Portfolio.self,"portfolio",in:s.workspace) ?? FamilyLedger.portfolio(cursor.rows)
-                for op in pending {try database.enqueue(op,portfolio:current,workspace:s.workspace)}
-                try database.set([FamilyOperation](),"outbox",in:previous.workspace)
+                try database.enqueue(contentsOf:pending,portfolio:current,workspace:s.workspace)
+                try database.setOutbox([],in:previous.workspace)
                 if previous.isOwner {try database.set(previous,"previousFamilySession",in:s.workspace)}
                 try database.remove("admissionPreviousSession",in:s.workspace)
             }
@@ -476,7 +504,11 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         let headRecord=try await accessibleRoot(s)
         let head=try decode(CloudHead.self,record:headRecord)
         guard head.familyID==s.familyID else {throw FamilyError.corruptOperation}
+        guard session==s,!accountLocked,identity==s.identity else{throw FamilyError.invalidIdentity}
         isFrozen=head.frozen;migrationURL=head.migrationURL.flatMap(URL.init(string:));transferTarget=head.transferTarget
+        if notify, !admissionPending, !isChangingWorkspace, let settledHead,
+           settledHead.latest == head.latest, settledHead.revision == head.revision,
+           try database.outboxCount(in: s.workspace) == 0 { return }
         var cursor=try database.value(CloudCursor.self,"cursor",in:s.workspace) ?? .init()
         if cursor.verifiedOperations==nil {cursor=CloudCursor()}
         var stack:[(CloudManifest,FamilyOperation,String?)]=[];var walk=head.latest;var seen=Set<String>()
@@ -487,23 +519,14 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             let record=try await fetchRecord(.init(recordName:"op-"+id,zoneID:s.zone), from: db)
             let manifest=try decode(CloudManifest.self,record:record)
             guard manifest.operationID==id else {throw FamilySyncIssue.chain}
-            var bytes=Data()
             phase="pull.chunks"
-            let batchSize = CloudChunkUpload.maxRecords
-            for offset in stride(from: 0, to: manifest.chunks.count, by: batchSize) {
-                let end = min(offset + batchSize, manifest.chunks.count)
-                let ids = manifest.chunks[offset..<end].map { CKRecord.ID(recordName: $0, zoneID: s.zone) }
-                downloadProgress = "Baixando histórico · blocos \(offset + 1) a \(end) de \(manifest.chunks.count)"
-                let records = try await cloudRequest { try await db.records(for: ids) }
-                for id in ids {
-                    guard let record = try records[id]?.get(),
-                          let data = record.encryptedValues["payload"] as? Data,
-                          data.count < 100_000_000 - bytes.count else { throw FamilySyncIssue.payload }
-                    bytes.append(data)
-                }
+            let bytes = try await fetchChunks(manifest.chunks, in: s.zone, from: db) { first, last in
+                self.downloadProgress = "Baixando histórico · blocos \(first) a \(last) de \(manifest.chunks.count)"
             }
-            guard FamilyCodec.hash(bytes)==manifest.hash else {throw FamilySyncIssue.checksum}
-            let op=try JSONDecoder().decode(FamilyOperation.self,from:bytes)
+            let op = try await Task.detached(priority: .userInitiated) {
+                guard FamilyCodec.hash(bytes) == manifest.hash else { throw FamilySyncIssue.checksum }
+                return try JSONDecoder().decode(FamilyOperation.self, from: bytes)
+            }.value
             guard op.id==manifest.operationID else{throw FamilySyncIssue.chain}
             stack.append((manifest,op,record.creatorUserRecordID?.recordName));walk=manifest.previous
         }
@@ -529,15 +552,18 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         for op in queue {
             do {local=try op.applying(to:local)}catch FamilyError.conflict(let keys) {conflict=op;conflictKeys=keys;break}
         }
-        if let p=try? FamilyLedger.portfolio(local) {portfolio=p}
+        if !queue.isEmpty, let p=try? FamilyLedger.portfolio(local) {portfolio=p}
         phase="pull.persist"
         guard session==s,!accountLocked,identity==s.identity else{throw FamilyError.invalidIdentity}
         try database.transactionThrowing {
             try database.set(cursor,"cursor",in:s.workspace)
-            try database.set(queue,"outbox",in:s.workspace)
+            try database.setOutbox(queue,in:s.workspace)
             try database.set(portfolio,"portfolio",in:s.workspace)
         }
-        if notify,!admissionPending {onPortfolio?(portfolio)}
+        if notify, !admissionPending, let onPortfolio {
+            onPortfolio(portfolio)
+            settledHead = queue.isEmpty ? (cursor.latest, cursor.revision) : nil
+        }
         if head.frozen {status="Transferência de administração em andamento"}
     }
     private func isConcurrentWrite(_ error:Error)->Bool {
@@ -642,7 +668,9 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         guard let p=try database.value(Portfolio.self,"portfolio",in:s.workspace),var family=p.family else{return}
         let accepted=Set(value.participants.filter{$0.acceptanceStatus == .accepted}.compactMap{$0.userIdentity.userRecordID?.recordName})
         let previous=Set(try database.value([String].self,"acceptedMembers",in:s.workspace) ?? [])
-        try database.set(Array(accepted),"acceptedMembers",in:s.workspace)
+        if accepted != previous {
+            try database.set(accepted.sorted(), "acceptedMembers", in: s.workspace)
+        }
         guard !isFrozen else{return}
         let before=p
         for index in family.people.indices where family.people[index].id != family.principalID {
@@ -657,11 +685,19 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
     }
     private func saveRecovery() async throws {
         guard let s=session,let cursor=try database.value(CloudCursor.self,"cursor",in:s.workspace) else{return}
-        let familyPortfolio=try FamilyLedger.portfolio(cursor.rows)
-        guard let family=familyPortfolio.family,let person=family.people.first(where:{$0.cloudUserID==s.identity}) else{return}
         let pending=try database.value(IndividualRecovery.self,"recovery",in:s.workspace)
-        let snapshot=pending?.revision==cursor.revision ? pending!:IndividualRecovery(portfolio:FamilyLedger.recovery(familyPortfolio,personID:person.id),date:Date(),revision:cursor.revision,familyName:family.name)
-        try database.set(snapshot,"recovery",in:s.workspace);recovery=snapshot
+        let snapshot: IndividualRecovery
+        if let pending, pending.revision == cursor.revision {
+            snapshot = pending
+        } else {
+            let familyPortfolio = try FamilyLedger.portfolio(cursor.rows)
+            guard let family = familyPortfolio.family,
+                  let person = family.people.first(where: { $0.cloudUserID == s.identity }) else { return }
+            snapshot = IndividualRecovery(portfolio: FamilyLedger.recovery(familyPortfolio, personID: person.id),
+                                          date: Date(), revision: cursor.revision, familyName: family.name)
+            try database.set(snapshot, "recovery", in: s.workspace)
+        }
+        recovery=snapshot
         let zone=CKRecordZone(zoneName:"IndividualRecovery")
         _ = try await container.privateCloudDatabase.save(zone)
         let prepared=try await Task.detached(priority:.userInitiated) {let data=try FamilyCodec.encode(snapshot);return (data,FamilyCodec.hash(data))}.value
@@ -672,7 +708,10 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         let oldManifest=old.flatMap{try? decode(RecoveryManifest.self,record:$0)}
         guard session==s,identity==s.identity,!accountLocked else{throw FamilyError.invalidIdentity}
         if oldManifest?.hash==contentHash,oldManifest?.date==snapshot.date {
-            try database.set(snapshot.date,"privateRecoveryConfirmed",in:s.workspace);return
+            if privateRecoveryConfirmed() != snapshot.date {
+                try database.set(snapshot.date, "privateRecoveryConfirmed", in: s.workspace)
+            }
+            return
         }
         let names=try await saveChunks(data,prefix:"recovery-"+s.familyID+"-"+contentHash,zone:zone.zoneID,db:container.privateCloudDatabase,parent:nil)
         let record=old ?? CKRecord(recordType:"IndividualRecovery",recordID:id)
@@ -703,24 +742,40 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
         guard !isBusy,session==nil else{return}
         isBusy=true;defer{isBusy=false;if remoteRefreshScheduled || ((queuedCount()>0 || admissionPending) && problem==nil && conflict==nil) {scheduleSync()}}
         do {
-            _ = try await checkIdentity()
-            if let identity {pendingDrafts=try database.value([IndividualRecovery].self,"pendingOwnDrafts",in:identity) ?? []}
+            let recoveryIdentity = try await checkIdentity()
+            pendingDrafts = try database.value([IndividualRecovery].self, "pendingOwnDrafts", in: recoveryIdentity) ?? []
+            let db = container.privateCloudDatabase
             let zone=CKRecordZone.ID(zoneName:"IndividualRecovery",ownerName:CKCurrentUserDefaultName)
-            var token:CKServerChangeToken?;var manifests:[CKRecord]=[];var more=true
+            var token: CKServerChangeToken?
+            var manifestIDs = Set<CKRecord.ID>()
+            var more = true
+            phase = "recovery.discover"
             while more {
-                let result=try await container.privateCloudDatabase.recordZoneChanges(inZoneWith:zone,since:token)
-                for value in result.modificationResultsByID.values {let item=try value.get();if item.record.recordType=="IndividualRecovery" {manifests.append(item.record)}}
-                token=result.changeToken;more=result.moreComing
+                let pageToken = token
+                let result = try await cloudRequest { try await db.recordZoneChanges(inZoneWith: zone, since: pageToken, desiredKeys: []) }
+                for (id, value) in result.modificationResultsByID {
+                    if try value.get().record.recordType == "IndividualRecovery" { manifestIDs.insert(id) }
+                }
+                for deletion in result.deletions { manifestIDs.remove(deletion.recordID) }
+                token = result.changeToken
+                more = result.moreComing
             }
             var snapshots:[IndividualRecovery]=[]
-            for record in manifests {
-                let manifest=try decode(RecoveryManifest.self,record:record);var bytes=Data()
-                for name in manifest.chunks {let chunk=try await container.privateCloudDatabase.record(for:.init(recordName:name,zoneID:zone));guard let data=chunk.encryptedValues["payload"] as? Data else{throw FamilyError.corruptOperation};bytes.append(data);guard bytes.count<100_000_000 else{throw FamilyError.corruptOperation}}
-                guard FamilyCodec.hash(bytes)==manifest.hash else{throw FamilyError.corruptOperation}
-                snapshots.append(try JSONDecoder().decode(IndividualRecovery.self,from:bytes))
+            for id in manifestIDs {
+                guard session == nil, identity == recoveryIdentity else { throw FamilyError.invalidIdentity }
+                let record = try await fetchRecord(id, from: db)
+                let manifest = try decode(RecoveryManifest.self, record: record)
+                let bytes = try await fetchChunks(manifest.chunks, in: zone, from: db)
+                let snapshot = try await Task.detached(priority: .userInitiated) {
+                    guard FamilyCodec.hash(bytes) == manifest.hash else { throw FamilyError.corruptOperation }
+                    return try JSONDecoder().decode(IndividualRecovery.self, from: bytes)
+                }.value
+                snapshots.append(snapshot)
             }
+            try Task.checkCancellation()
+            guard session == nil, identity == recoveryIdentity else { throw FamilyError.invalidIdentity }
             availableRecoveries=snapshots.sorted{$0.date>$1.date}
-            if let identity {pendingDrafts=try database.value([IndividualRecovery].self,"pendingOwnDrafts",in:identity) ?? []}
+            pendingDrafts = try database.value([IndividualRecovery].self, "pendingOwnDrafts", in: recoveryIdentity) ?? []
             problem=nil
         }catch let error as CKError where error.code == .zoneNotFound {availableRecoveries=[];problem="Nenhuma cópia individual encontrada nesta conta."}
         catch {handle(error)}
@@ -792,7 +847,7 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             session=destination;isFrozen=false
             let queue=try database.value([FamilyOperation].self,"outbox",in:destination.workspace) ?? []
             for op in queue {try await pull(notify:false);try await publish(op)}
-            try database.set([FamilyOperation](),"outbox",in:destination.workspace)
+            try database.setOutbox([],in:destination.workspace)
             try await pull(notify:false)
             let invitation=try await prepareShareWhileBusy()
             guard let url=invitation.url else{throw FamilyError.corruptOperation}
@@ -805,8 +860,8 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             let pending=try database.value([FamilyOperation].self,"outbox",in:old.workspace) ?? []
             let current=try database.value(Portfolio.self,"portfolio",in:destination.workspace) ?? p
             try database.transactionThrowing {
-                for op in pending {try database.enqueue(op,portfolio:current,workspace:destination.workspace)}
-                try database.set([FamilyOperation](),"outbox",in:old.workspace)
+                try database.enqueue(contentsOf:pending,portfolio:current,workspace:destination.workspace)
+                try database.setOutbox([],in:old.workspace)
                 try database.set(old,"previousFamilySession",in:destination.workspace)
                 try database.set(destination,"session",in:"installation")
             }
@@ -830,7 +885,8 @@ final class CloudFamilyService:NSObject, CKSyncEngineDelegate {
             guard let index=queue.firstIndex(where:{$0.id==conflict.id}) else{return}
             if useLocal {let cursor=try database.value(CloudCursor.self,"cursor",in:s.workspace)!;queue[index]=conflict.rebased(on:cursor.rows)}
             else {queue.remove(at:index)}
-            try database.set(queue,"outbox",in:s.workspace)
+            try database.setOutbox(queue,in:s.workspace)
+            settledHead = nil
             self.conflict=nil;conflictKeys=[];scheduleSync()
         }catch{handle(error)}
     }

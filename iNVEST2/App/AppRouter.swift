@@ -3,7 +3,9 @@ import Observation
 import InvestCore
 
 enum JourneyRoute:Hashable {
+    case retirementReserve, retirementPayments, incomeCalendar, futureIncome, portfolioCoverage
     case incomeAssets,otherAssets,allAssets,jointAssets,individualAssets
+    case assetKind(IncomeAssetKind)
     case settings,market,planEditor,scenarios,classification,contributions,coverage,importHistory,month(Date),receipt(String)
 }
 @MainActor @Observable final class AppRouter {
@@ -30,9 +32,15 @@ struct JourneyDestination:View {
     let route:JourneyRoute
     var body:some View {
         switch route {
+        case .retirementReserve: EmergencyReserveView()
+        case .retirementPayments: RetirementPaymentsView()
+        case .incomeCalendar: IncomeCalendarView()
+        case .futureIncome: FutureIncomeSimulatorView()
+        case .portfolioCoverage: PortfolioCoverageView()
         case .incomeAssets:IncomeAssetsView(mode:.income)
         case .otherAssets:IncomeAssetsView(mode:.others)
         case .allAssets:IncomeAssetsView()
+        case .assetKind(let kind):IncomeAssetsView(initialKind: kind)
         case .jointAssets:IncomeAssetsView(joint:true)
         case .individualAssets:IncomeAssetsView(individual:true)
         case .settings:SettingsView()

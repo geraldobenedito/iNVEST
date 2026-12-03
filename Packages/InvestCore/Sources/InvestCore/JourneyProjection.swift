@@ -5,6 +5,7 @@ public struct JourneyProjection:Sendable {
     public var requiredAtGoal:Double
     public var projectedAtGoal:Double
     public var desiredDate:Date
+    public var plannedDate:Date
     public var estimatedDate:Date?
     public var incomeGoal:Decimal
     public var monthlyConfigured:Double
@@ -16,9 +17,17 @@ public struct JourneyProjection:Sendable {
     public var referenceDate:Date
     public var currentIncomeCapacity:Double
     public var capitalPartial:Bool
+    public var externalMonthlyIncome:[Date:Decimal]
     public var progress:Double {requiredAtGoal>0 ? max(0,capitalNow/requiredAtGoal):1}
     public var gapNow:Double {max(0,requiredAtGoal-capitalNow)}
     public var gapAtGoal:Double {max(0,requiredAtGoal-projectedAtGoal)}
+    public var firstCapitalShortfall:Date? {monthlyPoints.first{$0.capital < -0.01}?.date}
+
+    /// Estimated passive income available to fund the goal, after eligible external costs.
+    /// Financial distributions are represented by the assumed yield on the remaining capital.
+    public func estimatedMonthlyIncome(at point: JourneyPoint) -> Decimal {
+        max(0, Decimal(max(0, point.incomeCapacity)) + (externalMonthlyIncome[point.date] ?? 0))
+    }
 }
 public enum JourneyProjectionEngine {
     private struct Person {var target:Date;var final:Date;var contribution:Double;var support:Double}
@@ -56,11 +65,14 @@ public enum JourneyProjectionEngine {
         let dates=(0...months).map{c.date(byAdding:.month,value:$0,to:start)!}
         let firstFraction=max(0,min(1,dates[1].timeIntervalSince(now)/dates[1].timeIntervalSince(start)))
         var baseNeeds:[Double]=[]
+        var externalIncome:[Date:Decimal]=[:]
         for m in 0..<months {
             let date=m==0 ? now:dates[m]
             let income=PassiveIncomeEngine.externalMonthly(p,at:date)
+            externalIncome[date]=income
             baseNeeds.append(max(0,FinancialFormat.double(plan.monthlyGoal-income)))
         }
+        externalIncome[final]=PassiveIncomeEngine.externalMonthly(p,at:final)
         var requirements=Array(repeating:0.0,count:months+1)
         for m in (0..<months).reversed() {
             requirements[m]=plan.withdrawals ? (baseNeeds[m]+requirements[m+1])/(1+r):max(baseNeeds[m]/y,requirements[m+1])
@@ -115,7 +127,7 @@ public enum JourneyProjectionEngine {
         if let last=allPoints.last,!annual.contains(where:{$0.date==last.date}) {annual.append(last)}
         guard actual.capital.isFinite,required.isFinite,capital.isFinite,abs(actual.capital)<1e30,required<1e30 else{return nil}
         let configured=people.filter{$0.target>start}.map(\.contribution).reduce(0,+)
-        return .init(capitalNow:capital,requiredAtGoal:required,projectedAtGoal:actual.capital,desiredDate:max(now,last),estimatedDate:estimated,incomeGoal:plan.monthlyGoal,monthlyConfigured:configured,additionalMonthly:additional,points:annual,monthlyPoints:allPoints,feasible:feasible,consumesPrincipal:plan.withdrawals,referenceDate:now,currentIncomeCapacity:capital*y,capitalPartial:wealth.isPartial)
+        return .init(capitalNow:capital,requiredAtGoal:required,projectedAtGoal:actual.capital,desiredDate:max(now,last),plannedDate:last,estimatedDate:estimated,incomeGoal:plan.monthlyGoal,monthlyConfigured:configured,additionalMonthly:additional,points:annual,monthlyPoints:allPoints,feasible:feasible,consumesPrincipal:plan.withdrawals,referenceDate:now,currentIncomeCapacity:capital*y,capitalPartial:wealth.isPartial,externalMonthlyIncome:externalIncome)
     }
     public static func recordBaselineIfNeeded(before:Portfolio,after:inout Portfolio,now:Date=Date()) {
         let key=fingerprint(after)

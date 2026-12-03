@@ -4,5 +4,6 @@
 <!-- Uses only operating-system encryption (CloudKit, HTTPS and Keychain); no proprietary encryption. -->
 <key>ITSAppUsesNonExemptEncryption</key><false/>
 <key>CKSharingSupported</key><true/>
+<key>NSFaceIDUsageDescription</key><string>Use o Face ID para desbloquear o iNVEST e proteger seus dados financeiros.</string>
 <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 </dict></plist>

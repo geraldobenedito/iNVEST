@@ -12,27 +12,39 @@ struct IncomeAssetsView:View {
     @State private var expanded:Set<IncomeAssetKind>=[]
     @State private var data:IncomeAssetBreakdown?
     @State private var preparedKey:SelectionKey?
+    private let initialKind: IncomeAssetKind?
     private struct SelectionKey:Equatable {var revision:Int;var scope:FamilyScope;var ready:Bool;var mode:IncomeAssetMode;var ownership:AssetOwnershipMode}
     private var selectionKey:SelectionKey {.init(revision:store.portfolioRevision,scope:store.familyScope,ready:store.journey != nil,mode:mode,ownership:ownership)}
-    init(mode:IncomeAssetMode = .all,joint:Bool=false,individual:Bool=false) {
+    init(mode:IncomeAssetMode = .all,joint:Bool=false,individual:Bool=false,initialKind:IncomeAssetKind?=nil) {
         _mode=State(initialValue:mode);_ownership=State(initialValue:joint ? .joint:individual ? .individual:.all)
+        self.initialKind = initialKind
+        _selectedKind = State(initialValue: initialKind)
+        _expanded = State(initialValue: Set(initialKind.map { [$0] } ?? []))
     }
     var body:some View {
         ScrollView {LazyVStack(alignment:.leading,spacing:24) {
-            PageHeading(eyebrow:"Patrimônio e renda",title:mode == .income ? "O que sustenta sua renda.":mode == .others ? "O restante do patrimônio.":"Cada bem, com clareza.",subtitle:"Tipos de bens, patrimônio e renda na visão individual ou familiar selecionada. Bens conjuntos são contados uma única vez.")
+            PageHeading(eyebrow:"Patrimônio e renda",title:initialKind.flatMap { _ in selectedKind?.title } ?? (mode == .income ? "O que sustenta sua renda.":mode == .others ? "O restante do patrimônio.":"Cada bem, com clareza."),subtitle:"Tipos de bens, patrimônio e renda na visão individual ou familiar selecionada. Bens conjuntos são contados uma única vez.")
             Picker("Papel no patrimônio",selection:$mode) {ForEach(IncomeAssetMode.allCases,id:\.self) {Text($0.rawValue).tag($0)}}.pickerStyle(.segmented)
             if store.canonicalPortfolio.family != nil {Picker("Titularidade",selection:$ownership) {ForEach(AssetOwnershipMode.allCases,id:\.self) {Text($0.rawValue).tag($0)}}.accessibilityIdentifier("income-ownership-filter")}
             if let data,preparedKey==selectionKey {
+                let focused = initialKind == nil ? nil : data.groups.first { $0.kind == selectedKind }
+                let count = focused?.rows.count ?? data.count
+                let unvalued = focused?.unvaluedCount ?? data.unvaluedCount
+                let value = focused?.knownValue ?? data.knownValue
+                let income = focused == nil ? data.monthlyIncome : focused?.monthlyIncome
+                let isPartial = focused?.incomeIsPartial ?? data.incomeIsPartial
                 Card {
-                    Text("\(data.count) bens · valor avaliado").font(.subheadline).foregroundStyle(Theme.muted)
-                    Text(data.count>data.unvaluedCount ? FinancialFormat.money(data.knownValue):"Sem avaliação").font(.title.bold()).moneyPrivacy(store.hideValues).accessibilityIdentifier("income-assets-total")
-                    if let income=data.monthlyIncome {Text("Renda bruta estimada: \(FinancialFormat.money(income)) / mês").font(.subheadline).moneyPrivacy(store.hideValues)}
-                    Text("Valores antes das dívidas. Gráficos e total consideram todos os tipos nesta seleção; o filtro de tipo altera a lista abaixo.").font(.caption).foregroundStyle(Theme.muted)
-                    if data.unvaluedCount>0 || data.incomeIsPartial {Label("Há valores ou rendas parciais nesta seleção",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(Theme.amber)}
+                    Text("\(count) bens · valor avaliado").font(.subheadline).foregroundStyle(Theme.muted)
+                    Text(count>unvalued ? FinancialFormat.money(value):"Sem avaliação").font(.title.bold()).moneyPrivacy(store.hideValues).accessibilityIdentifier("income-assets-total")
+                    if let income {Text("Renda bruta estimada: \(FinancialFormat.money(income)) / mês").font(.subheadline).moneyPrivacy(store.hideValues)}
+                    Text(focused == nil ? "Valores antes das dívidas. Gráficos e total consideram todos os tipos nesta seleção; o filtro de tipo altera a lista abaixo." : "Valor avaliado deste tipo de bem, antes das dívidas.").font(.caption).foregroundStyle(Theme.muted)
+                    if unvalued>0 || isPartial {Label("Há valores ou rendas parciais nesta seleção",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(Theme.amber)}
                 }
                 if data.groups.isEmpty {ContentUnavailableView("Nenhum bem nesta seleção",systemImage:"square.grid.2x2",description:Text("Altere os filtros ou revise o cadastro e a classificação dos bens."))}
                 else {
-                    IncomeAssetCharts(data:data,hideValues:store.hideValues,selectedKind:$selectedKind)
+                    if focused == nil {
+                        IncomeAssetCharts(data:data,hideValues:store.hideValues,selectedKind:$selectedKind)
+                    }
                     HStack {Text("Bens por tipo").font(.title3.bold());Spacer();if selectedKind != nil {Button("Mostrar todos"){selectedKind=nil}.buttonStyle(.bordered).accessibilityIdentifier("income-show-all-types")}}
                     Picker("Tipo de bem",selection:$selectedKind) {
                         Text("Todos os tipos").tag(IncomeAssetKind?.none)
@@ -71,10 +83,10 @@ struct IncomeAssetsView:View {
     @MainActor private func prepare() async {
         let key=selectionKey;data=nil
         guard let assets=store.journey?.passive.assets else{return}
-        let mode=mode,ownership=ownership
+        let mode=mode,ownership=ownership, includesCash = initialKind == nil
         let prepared=await Task.detached(priority:.userInitiated) {
             IncomeAssetBreakdownEngine.build(assets.filter {row in
-                (mode == .all || (mode == .income ? row.asset.purpose == .distributes:row.asset.purpose != .distributes)) && (ownership == .all || (ownership == .joint ? row.isJoint:!row.isJoint))
+                (includesCash || !row.asset.isCash) && (mode == .all || (mode == .income ? row.asset.purpose == .distributes:row.asset.purpose != .distributes)) && (ownership == .all || (ownership == .joint ? row.isJoint:!row.isJoint))
             })
         }.value
         guard !Task.isCancelled,key==selectionKey else{return}

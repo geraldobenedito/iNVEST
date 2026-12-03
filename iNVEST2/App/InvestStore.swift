@@ -6,40 +6,143 @@ import UserNotifications
 
 @MainActor @Observable
 final class InvestStore {
-    private(set) var canonicalPortfolio = Portfolio() {didSet {portfolioRevision += 1;scheduleJourney()}}
+    let subscription = SubscriptionStore()
+    private(set) var canonicalPortfolio = Portfolio() {
+        didSet {
+            scopedPortfolio = nil
+            portfolioRevision += 1
+            scheduleJourney()
+        }
+    }
     private(set) var portfolioRevision=0
     private(set) var journey:JourneyDashboard?
+    private let wealthHistoryStore = WealthHistoryStore()
+    private var recordedWealth: (file: URL, result: WealthHistoryStore.Result)?
+    var wealthHistory: WealthHistoryStore.Result? {
+        guard let recordedWealth, recordedWealth.file == wealthHistoryFile else { return nil }
+        return recordedWealth.result
+    }
+    var isLoadingWealthHistory: Bool {
+        wealthHistory == nil && wealthHistoryFile != nil && loadError == nil
+    }
+    private(set) var wealthComposition: IncomeAssetBreakdown?
+    private(set) var financialCalendar: FinancialCalendar?
+    private(set) var incomeInsights: PortfolioIncomeInsights?
+    private(set) var retirement = RetirementLocalState()
+    private(set) var retirementReadError = false
+    @ObservationIgnored private var loadedRetirementFile: URL?
+    @ObservationIgnored private var retirementRevision = 0
     private var journeyTask:Task<Void,Never>?
+    private(set) var strategicPlan: StrategicPlanReport?
+    private(set) var isCalculatingStrategicPlan = false
+    private var strategicPlanTask: Task<Void, Never>?
+    @ObservationIgnored private var strategicPlanInput: StrategicPlanInput?
+    private struct StrategicPlanInput: Equatable {
+        var revision: Int
+        var day: Date
+        var retirementRevision: Int
+    }
     private var journeyRevision=0
     @ObservationIgnored private var journeyInput: JourneyInput?
     private struct JourneyInput: Equatable {
         let revision: Int
         let scope: FamilyScope
         let day: Date
+        let retirementRevision: Int
+        let historyFile: URL?
     }
     func scheduleJourney() {
+        loadRetirementWorkspace()
         let now = Date()
-        let input = JourneyInput(revision: portfolioRevision, scope: familyScope, day: JourneyEngine.calendar.startOfDay(for: now))
+        let input = JourneyInput(revision: portfolioRevision, scope: familyScope,
+                                 day: JourneyEngine.calendar.startOfDay(for: now), retirementRevision: retirementRevision,
+                                 historyFile: wealthHistoryFile)
+        scheduleStrategicPlan(now: now, day: input.day)
         guard journeyInput != input else { return }
         journeyInput = input
         journey=nil
+        wealthComposition = nil
+        financialCalendar = nil
+        incomeInsights = nil
         journeyRevision += 1;let revision=journeyRevision
         journeyTask?.cancel()
-        let source=canonicalPortfolio,scope=familyScope
-        journeyTask=Task {
+        let source = canonicalPortfolio, scope = familyScope, settings = retirement.settings
+        journeyTask = Task {
             guard !Task.isCancelled else { return }
-            let snapshot=await Task.detached(priority:.userInitiated) {JourneyEngine.dashboard(source,scope:scope,now:now)}.value
-            guard !Task.isCancelled,revision==journeyRevision else{return}
-            journey=snapshot
+            let worker = Task.detached(priority: .userInitiated) {
+                let dashboard = JourneyEngine.dashboard(source, scope: scope, now: now, includeLegacyProjection: false)
+                let breakdown = IncomeAssetBreakdownEngine.build(dashboard.passive.assets.filter { !$0.asset.isCash })
+                let visible = JourneyEngine.scoped(source, scope)
+                let calendar = RetirementIncomeEngine.calendar(portfolio: source, scope: scope, dashboard: dashboard, settings: settings)
+                let reserves = Dictionary(grouping: settings.reserve, by: \.id).compactMapValues { values -> Decimal? in
+                    guard values.count == 1, let row = values.first,
+                          row.ownershipKey == StrategicPlanEngine.ownershipKey(source, assetID: row.id),
+                          row.amount.isFinite, row.amount > 0 else { return nil }
+                    return row.amount * PassiveIncomeEngine.weight(source, key: row.id, scope: scope)
+                }
+                return (dashboard, breakdown, calendar,
+                        PortfolioIncomeInsights(visible, reserveByPosition: reserves, dashboard: dashboard))
+            }
+            let (snapshot, composition, calendar, insights) = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, revision == journeyRevision else { return }
+            journey = snapshot
+            wealthComposition = composition
+            financialCalendar = calendar
+            incomeInsights = insights
+            if let file = input.historyFile, file == wealthHistoryFile, loadError == nil {
+                #if DEBUG
+                let historyDate = isDemo && ProcessInfo.processInfo.arguments.contains("--wealth-history-previous-day")
+                    ? JourneyEngine.calendar.date(byAdding: .day, value: -1, to: now) ?? now : now
+                #else
+                let historyDate = now
+                #endif
+                let result = await wealthHistoryStore.record(snapshot.wealth, at: historyDate, file: file)
+                guard !Task.isCancelled, revision == journeyRevision, file == wealthHistoryFile else { return }
+                recordedWealth = (file, result)
+            }
         }
     }
+    private func scheduleStrategicPlan(now: Date, day: Date) {
+        let input = StrategicPlanInput(revision: portfolioRevision, day: day, retirementRevision: retirementRevision)
+        guard strategicPlanInput != input else { return }
+        strategicPlanInput = input
+        strategicPlanTask?.cancel()
+        strategicPlan = nil
+        let portfolio = canonicalPortfolio
+        isCalculatingStrategicPlan = portfolio.wealthState.plan?.confirmed == true
+        guard isCalculatingStrategicPlan else { return }
+        let settings = retirement.settings
+        strategicPlanTask = Task { [weak self] in
+            let result = await buildStrategicPlan(portfolio, now: now, retirement: settings)
+            guard let self, !Task.isCancelled, strategicPlanInput == input else { return }
+            strategicPlan = result
+            isCalculatingStrategicPlan = false
+        }
+    }
+
     var familyScope: FamilyScope = .family {didSet {scheduleJourney()}}
     var familyService: CloudFamilyService?
     var familySetupError: String?
     var familyImportOwnerID: String?
+    @ObservationIgnored private var scopedPortfolio: (revision: Int, scope: FamilyScope, value: Portfolio)?
     var portfolio: Portfolio {
-        guard canonicalPortfolio.family != nil else {return canonicalPortfolio}
-        switch familyScope {case .family:return FamilyLedger.projection(canonicalPortfolio,personID:nil);case .person(let id):return FamilyLedger.projection(canonicalPortfolio,personID:id)}
+        let source = canonicalPortfolio
+        guard source.family != nil else { return source }
+        let revision = portfolioRevision
+        let scope = familyScope
+        if let scopedPortfolio, scopedPortfolio.revision == revision, scopedPortfolio.scope == scope {
+            return scopedPortfolio.value
+        }
+        let personID: String?
+        switch scope {
+        case .family: personID = nil
+        case .person(let id): personID = id
+        }
+        let value = FamilyLedger.projection(source, personID: personID)
+        scopedPortfolio = (revision, scope, value)
+        return value
     }
     var isFamilyOverview:Bool {canonicalPortfolio.family != nil && familyScope == .family}
     var selectedPersonName:String? {if case .person(let id)=familyScope {return canonicalPortfolio.family?.people.first{$0.id==id}?.name};return nil}
@@ -65,6 +168,7 @@ final class InvestStore {
     var needsOnboarding=false
     var reviewingTutorial=false
     var initialImport=false
+    var initialReserve=false
     private var onboardingFile:URL {directory.appendingPathComponent("onboarding-v1.json")}
     func saveOnboardingDraft() {
         do {try JSONEncoder().encode(onboarding).write(to:onboardingFile,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])}
@@ -105,6 +209,78 @@ final class InvestStore {
     private let directory: URL
     private var file: URL { directory.appendingPathComponent("portfolio-v2.json") }
 
+    var planLocalFile: URL? {
+        let space: String
+        if isDemo {
+            space = "demo:" + (canonicalPortfolio.family?.id ?? "solo")
+        } else if let service = familyService {
+            guard !service.accountLocked, !service.admissionPending, !service.isChangingWorkspace else { return nil }
+            if let family = canonicalPortfolio.family {
+                guard let session = service.session, session.familyID == family.id,
+                      service.identity == session.identity else { return nil }
+                space = "family:" + session.workspace
+            } else {
+                guard service.session == nil else { return nil }
+                space = "solo"
+            }
+        } else {
+            guard canonicalPortfolio.family == nil else { return nil }
+            space = "solo"
+        }
+        let key = FamilyCodec.hash(Data(space.utf8))
+        return directory.appendingPathComponent("plan-local-v1", isDirectory: true)
+            .appendingPathComponent(key + ".json")
+    }
+
+    var retirementLocalFile: URL? {
+        guard let file = planLocalFile else { return nil }
+        return file.deletingPathExtension().appendingPathExtension("retirement.json")
+    }
+
+    private var wealthHistoryFile: URL? {
+        guard let workspace = planLocalFile else { return nil }
+        let scope: String
+        switch familyScope {
+        case .family: scope = "group"
+        case .person(let id): scope = FamilyCodec.hash(Data(id.utf8))
+        }
+        return workspace.deletingPathExtension().appendingPathExtension("wealth-\(scope).json")
+    }
+
+    private func loadRetirementWorkspace() {
+        let file = retirementLocalFile
+        guard file != loadedRetirementFile else { return }
+        loadedRetirementFile = file
+        retirementRevision += 1
+        do {
+            retirement = try RetirementLocalState.load(file)
+            retirementReadError = false
+        } catch {
+            retirement = .init()
+            retirementReadError = true
+        }
+    }
+
+    @discardableResult func saveRetirement(_ workspace: URL?, _ edit: (inout RetirementLocalState) -> Void) -> Bool {
+        guard let file = retirementLocalFile, file == workspace, subscription.hasAccess, loadError == nil else { return false }
+        loadRetirementWorkspace()
+        guard !retirementReadError else { return false }
+        var next = retirement
+        edit(&next)
+        do {
+            try next.save(file)
+            let changedSettings = next.settings != retirement.settings
+            retirement = next
+            if changedSettings {
+                retirementRevision += 1
+                scheduleJourney()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
@@ -112,6 +288,7 @@ final class InvestStore {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             if ProcessInfo.processInfo.arguments.contains("--reset-ui-data") {
                 try? FileManager.default.removeItem(at: directory.appendingPathComponent("portfolio-v2.json"))
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent("plan-local-v1"))
             }
         } else { directory = documents }
         load()
@@ -179,14 +356,18 @@ final class InvestStore {
             }
         } catch { loadError = "Não foi possível abrir sua carteira. O arquivo original foi preservado. \(error.localizedDescription)" }
     }
-    private func write(_ next: Portfolio) throws {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(next)
+    private nonisolated static func encodeLocalPortfolio(_ next: Portfolio) throws -> Data {
+        let data = try JSONEncoder().encode(next)
         guard data.count < 100_000_000 else { throw ImportFailure.tooLarge }
+        return data
+    }
+    private func write(_ next: Portfolio) throws {
+        let data = try Self.encodeLocalPortfolio(next)
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
     @discardableResult func update(ownerID:String? = nil, wholePositions: Bool = false, _ mutate: (inout Portfolio) throws -> Void) -> Bool {
         guard loadError == nil else { errorMessage = loadError; return false }
+        guard subscription.hasAccess else { errorMessage = "Uma assinatura ativa libera alterações na carteira."; return false }
         do {
             if familyService?.accountLocked == true { throw FamilyError.invalidIdentity }
             let scope=wholePositions ? .family : (ownerID.map{FamilyScope.person($0)} ?? familyScope)
@@ -213,6 +394,7 @@ final class InvestStore {
         }
     }
     func commit(_ preview: ImportPreview) -> Bool {
+        guard subscription.hasAccess else { return false }
         if canonicalPortfolio.family != nil {
             do {
                 guard let owner=familyImportOwnerID,let service=familyService,!service.accountLocked else{throw FamilyError.missingOwner}
@@ -225,7 +407,7 @@ final class InvestStore {
     }
     /// Prepare ledger changes off the UI actor; refuse to overwrite a newer sync or edit.
     func commitImport(_ preview:ImportPreview,ownerID:String?,expectedRevision:Int) async -> Bool {
-        guard loadError==nil,portfolioRevision==expectedRevision else{errorMessage="A carteira mudou durante a revisão. Confira os grupos atualizados e tente novamente.";return false}
+        guard subscription.hasAccess, loadError==nil,portfolioRevision==expectedRevision else{errorMessage="A carteira mudou durante a revisão. Confira os grupos atualizados e tente novamente.";return false}
         let before=canonicalPortfolio,revision=portfolioRevision
         do {
             guard familyService?.accountLocked != true else{throw FamilyError.invalidIdentity}
@@ -234,11 +416,10 @@ final class InvestStore {
                 if before.family != nil {guard let ownerID else{throw FamilyError.missingOwner};next=try FamilyImport.apply(preview,to:before,personID:ownerID)}
                 else {next=try ImportJournal.apply(preview,to:before);JourneyProjectionEngine.recordBaselineIfNeeded(before:before,after:&next)}
                 try next.journeyState.validate(family:next.family)
-                let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
-                let data=try encoder.encode(next);guard data.count<100_000_000 else{throw ImportFailure.tooLarge}
+                let data = try Self.encodeLocalPortfolio(next)
                 return (next,data)
             }.value
-            guard portfolioRevision==revision,familyService?.accountLocked != true else{errorMessage="A carteira foi atualizada enquanto a importação era preparada. Confira a nova revisão antes de confirmar.";return false}
+            guard subscription.hasAccess, portfolioRevision==revision,familyService?.accountLocked != true else{errorMessage="A carteira foi atualizada enquanto a importação era preparada. Confira a nova revisão antes de confirmar.";return false}
             if before.family != nil {
                 guard let service=familyService else{throw FamilyError.invalidIdentity}
                 try service.enqueue(before:before,after:prepared.0,label:"Importar \(preview.provider.title) · revisão em grupos")
@@ -247,6 +428,7 @@ final class InvestStore {
         }catch{errorMessage=error.localizedDescription;return false}
     }
     func undoImport(_ id:String)->Bool {
+        guard subscription.hasAccess else { return false }
         guard canonicalPortfolio.family != nil else{return update{$0=try ImportJournal.undo(id,in:$0)}}
         do {
             guard let service=familyService else{throw FamilyError.invalidIdentity}
@@ -281,9 +463,54 @@ final class InvestStore {
             wealth.entries = [rent]
         }
         if ProcessInfo.processInfo.arguments.contains("--ui-testing"),ProcessInfo.processInfo.arguments.contains("--plan-demo") {plan.confirmed=true;canonicalPortfolio.availableCash=0;canonicalPortfolio.cashConfirmedAt=Date()}
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing"),
+           ProcessInfo.processInfo.arguments.contains("--plan-insight-demo") {
+            plan.confirmed = true
+            plan.monthlyGoal = 25000
+            var rent = BudgetItem()
+            rent.name = "Aluguel ou prestação da moradia"
+            rent.monthlyCost = 3500
+            var travel = BudgetItem()
+            travel.name = "Viagens e férias"
+            travel.annualAmount = 12000
+            travel.monthlyCost = 1000
+            plan.budget = [rent, travel]
+            var school = BudgetItem()
+            school.name = "Escola, faculdade e cursos"
+            school.monthlyCost = 2000
+            var dependent = Dependent()
+            dependent.name = "Clara"
+            dependent.birthDate = JourneyEngine.calendar.date(byAdding: .year, value: -8, to: Date())!
+            dependent.birthDateConfirmed = true
+            dependent.budget = [school]
+            plan.dependents = [dependent]
+        }
         #endif
         wealth.plan=plan;canonicalPortfolio.wealthState=wealth
         #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing"),
+           ProcessInfo.processInfo.arguments.contains("--contribution-reference-demo") {
+            let calendar = JourneyEngine.calendar
+            let now = Date()
+            func movement(_ id: String, daysAgo: Int, kind: MovementKind = .transfer,
+                          description: String) -> Movement {
+                Movement(id: id, date: calendar.date(byAdding: .day, value: -daysAgo, to: now)!,
+                         symbol: "CAIXA", institution: "Banco Aurora", kind: kind, description: description,
+                         quantity: 1, amount: 1_250)
+            }
+            canonicalPortfolio.movements = [
+                movement("old", daysAgo: 110, description: "Conciliação de reserva anterior"),
+                movement("new", daysAgo: 3, description: "Conciliação de reserva recente"),
+                movement("excluded", daysAgo: 1, kind: .buy, description: "Conciliação de reserva · compra")
+            ] + (0..<105).map { movement("reference-other-\($0)", daysAgo: 15 + $0, description: "Transferência") }
+                + [movement("archive", daysAgo: 150, description: "Conciliação de reserva arquivada")]
+        }
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing"),
+           ProcessInfo.processInfo.arguments.contains("--simulator-payment-history") {
+            let previousMonth = JourneyEngine.calendar.date(byAdding: .month, value: -1, to: JourneyEngine.monthStart(Date()))!
+            canonicalPortfolio.movements.append(.init(date: previousMonth, symbol: "AÇÃO EXEMPLO", institution: "Corretora Exemplo",
+                                                     kind: .income, description: "Dividendo de teste", quantity: 600, amount: 2_280))
+        }
         if ProcessInfo.processInfo.arguments.contains("--ui-testing"),ProcessInfo.processInfo.arguments.contains("--income-types-demo") {
             let previous=Calendar.current.date(byAdding:.month,value:-1,to:Date())!
             for (symbol,amount) in [("FII EXEMPLO",Decimal(2400)),("AÇÃO EXEMPLO",Decimal(1200))] {
@@ -302,6 +529,16 @@ final class InvestStore {
             guest.birthDate=Calendar.current.date(byAdding:.year,value:-35,to:Date());guest.monthlyContribution=2500
             canonicalPortfolio.family=FamilyMetadata(id:"ui-family",name:"Família de exemplo",principal:owner)
             canonicalPortfolio.family?.people.append(guest)
+            if ProcessInfo.processInfo.arguments.contains("--complete-plan-review-demo") {
+                let now = Date()
+                canonicalPortfolio.familyCash = [
+                    .init(personID: owner.id, amount: 0, confirmedAt: now),
+                    .init(personID: guest.id, amount: 0, confirmedAt: now)
+                ]
+                if let bond = canonicalPortfolio.positions.firstIndex(where: { $0.symbol == "TESOURO IPCA+" }) {
+                    canonicalPortfolio.positions[bond].maturity = JourneyEngine.calendar.date(byAdding: .year, value: 5, to: now)
+                }
+            }
             do {
                 try FamilyLedger.assignUnowned(&canonicalPortfolio,to:owner.id)
                 if !ProcessInfo.processInfo.arguments.contains("--empty-family-guest"),let id=canonicalPortfolio.positions.last?.id {canonicalPortfolio.family?.assignments["position:"+id]=[.init(guest.id,100)]}
@@ -328,7 +565,22 @@ final class InvestStore {
             ((try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast)<((try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
         }
     }
+    var canReadSubscriptionArchive: Bool { subscriptionArchiveIdentity != nil }
+
+    var subscriptionArchiveIdentity: String? {
+        guard loadError == nil else { return nil }
+        guard let family = canonicalPortfolio.family else {
+            return familyService?.accountLocked == true ? nil : "individual"
+        }
+        guard let service = familyService, let session = service.session,
+              session.familyID == family.id, service.identity == session.identity,
+              !service.accountLocked, !service.admissionPending, !service.isChangingWorkspace,
+              family.people.contains(where: { !$0.inactive && $0.cloudUserID == session.identity }) else { return nil }
+        return session.workspace
+    }
+
     func exportBackup(allFamily:Bool=false) throws -> URL {
+        guard canReadSubscriptionArchive else { throw FamilyError.invalidIdentity }
         let filename=allFamily ? "iNVEST-arquivo-familiar.json":canonicalPortfolio.family != nil ? "iNVEST-backup-individual.json":isDemo ? "iNVEST-demonstracao.json":"iNVEST-backup.json"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -337,7 +589,7 @@ final class InvestStore {
             if allFamily {exported=canonicalPortfolio}
             else {guard let id=myPersonID else{throw FamilyError.invalidIdentity};exported=FamilyLedger.recovery(canonicalPortfolio,personID:id)}
         }else{exported=portfolio}
-        try encoder.encode(exported).write(to: url, options: .atomic)
+        try encoder.encode(exported).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return url
     }
     func restoreBackup(from url: URL) throws {

@@ -43,6 +43,8 @@ public enum PassiveIncomeEngine {
     public static func suggestedPurpose(_ position:Position,hasIncome:Bool,hasRecurringIncome:Bool=false)->AssetPurpose {
         if hasRecurringIncome {return .distributes}
         if position.brokerage?.isPrivatePension == true {return .accumulates}
+        let payment = PaymentPattern.detect(position)
+        if payment.installments != nil || payment == .accumulation { return .accumulates }
         let text=B3Importer.normalize(position.symbol+" "+position.name)
         if position.assetClass == .fixedIncome {
             if text.contains("principal") {return .accumulates}
@@ -67,13 +69,19 @@ public enum PassiveIncomeEngine {
         if let policy=policies["entry:"+e.id.uuidString] {return policy.nature == .passive}
         return e.propertyID != nil && portfolio.wealthState.properties.first{$0.id==e.propertyID}?.purpose != "Moradia"
     }
+    static func recurringIncomeAssetIDs(_ p: Portfolio, policies: [String: ReceiptPolicy]) -> Set<String> {
+        Set(p.wealthState.entries.compactMap { entry in
+            guard entry.recurring, !entry.isExpense, passive(entry, policies: policies, portfolio: p) else { return nil }
+            return entryAsset(entry, policies: policies)
+        })
+    }
     public static func hasRecurringIncome(_ p:Portfolio,assetID:String)->Bool {
-        let policies=links(p)
-        return p.wealthState.entries.contains{$0.recurring && !$0.isExpense && passive($0,policies:policies,portfolio:p) && entryAsset($0,policies:policies)==assetID}
+        recurringIncomeAssetIDs(p, policies: links(p)).contains(assetID)
     }
     /// Normalize the canonical portfolio before selecting an owner: no fallback rent in another scope.
     public static func streams(_ p:Portfolio,at date:Date)->[RecurringIncomeStream] {
         let policies=links(p)
+        let recurring = recurringIncomeAssetIDs(p, policies: policies)
         let properties=Dictionary(p.wealthState.properties.map{("property:"+$0.id.uuidString,$0)},uniquingKeysWith:{$1})
         var result:[RecurringIncomeStream]=[]
         for e in p.wealthState.entries where e.recurring && e.date<=date && (e.endDate==nil || e.endDate!>=date) && passive(e,policies:policies,portfolio:p) {
@@ -84,7 +92,7 @@ public enum PassiveIncomeEngine {
         for property in p.wealthState.properties where property.isRented(on: date) && property.rentalAmount>0 {
             let key="property:"+property.id.uuidString
             // Explicit recurring receipts have their own allocations and term. Never add the contract again.
-            if hasRecurringIncome(p,assetID:key) {continue}
+            if recurring.contains(key) {continue}
             result.append(.init(assetID:key,ownershipKey:key,amount:property.rentalAmount*property.ownership/100,isExpense:false,isFinancial:false,isRental:true))
         }
         return result
@@ -108,6 +116,9 @@ public enum PassiveIncomeEngine {
         let receipts=JourneyEngine.receipts(raw).filter{$0.received && !$0.isExpense && $0.nature == .passive && $0.date>=start && $0.date<month}
         let normalized=streams(raw,at:now)
         let receivedByAsset = Dictionary(grouping: receipts.compactMap { receipt in receipt.assetID.map { ($0, receipt) } }, by: \.0)
+        let recurringIDs = recurringIncomeAssetIDs(raw, policies: links(raw))
+        let streamsByAsset = Dictionary(grouping: normalized.filter { !$0.isExpense }, by: \.assetID)
+        let properties = Dictionary(raw.wealthState.properties.map { ("property:" + $0.id.uuidString, $0) }, uniquingKeysWith: { first, _ in first })
         let annualCoverage = JourneyEngine.coverage(raw, scope: scope, from: start, through: end)
         let kinds=Dictionary(raw.positions.map{("position:"+$0.id,IncomeAssetKind.classify($0))},uniquingKeysWith:{$1})
         var rows:[PassiveAsset]=[],papers:Decimal=0,rents:Decimal=0,partial=false,known=false
@@ -116,9 +127,9 @@ public enum PassiveIncomeEngine {
             let ownership=allocations.map{s in "\(raw.family?.people.first{$0.id==s.personID}?.name ?? "Integrante") \(FinancialFormat.number(s.percent))%"}.joined(separator:" · ")
             var monthly:Decimal?,method="Não compõe a renda recorrente",rowPartial=false
             if asset.purpose == .distributes {
-                let recurring=normalized.filter{!$0.isExpense && $0.assetID==asset.id}
+                let recurring = streamsByAsset[asset.id, default: []]
                 if asset.isFinancial && !asset.isCash {
-                    if hasRecurringIncome(raw,assetID:asset.id) {
+                    if recurringIDs.contains(asset.id) {
                         monthly=recurring.reduce(0){$0+$1.amount*weight(raw,key:$1.ownershipKey,scope:scope)};method="Renda periódica informada"
                     } else {
                         let observed = (receivedByAsset[asset.id] ?? []).map(\.1)
@@ -130,9 +141,9 @@ public enum PassiveIncomeEngine {
                     }
                     papers += monthly ?? 0
                 } else if !asset.isCash {
-                    let property=raw.wealthState.properties.first{"property:"+$0.id.uuidString==asset.id}
-                    if !recurring.isEmpty || hasRecurringIncome(raw,assetID:asset.id) || property?.occupied==false {monthly=recurring.reduce(0){$0+$1.amount*weight(raw,key:$1.ownershipKey,scope:scope)}}
-                    method=hasRecurringIncome(raw,assetID:asset.id) ? "Lançamentos recorrentes vinculados":"Aluguel mensal informado × participação"
+                    let property = properties[asset.id]
+                    if !recurring.isEmpty || recurringIDs.contains(asset.id) || property?.occupied==false {monthly=recurring.reduce(0){$0+$1.amount*weight(raw,key:$1.ownershipKey,scope:scope)}}
+                    method=recurringIDs.contains(asset.id) ? "Lançamentos recorrentes vinculados":"Aluguel mensal informado × participação"
                     rents += monthly ?? 0
                 }
                 if monthly==nil {partial=true;rowPartial=true}else{known=true}

@@ -14,7 +14,7 @@ struct SettingsView: View {
     @State private var confirmRestore = false
     @State private var confirmClear = false
     private var versionLabel: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
         return "Versão \(version) · Build \(build)"
     }
@@ -34,6 +34,7 @@ struct SettingsView: View {
                 Button { showGoals = true } label: { Label("Metas de alocação e caixa", systemImage: "target") }
                 Button { showImport = true } label: { Label("Importar investimentos", systemImage: "tray.and.arrow.down") }
             }
+            AppAccessSettingsSection()
             Section {
                 Toggle("Lembrar de consultar o Radar às 8h", isOn: $reminder)
                     .onChange(of: reminder) { _, enabled in
@@ -47,6 +48,9 @@ struct SettingsView: View {
                 Link("Conhecer os planos e obter acesso ↗", destination: URL(string: "https://brapi.dev")!)
             } header: { Text("Cotações e fundamentos") } footer: { Text("A chave fica no Chaves do iPhone. Nas consultas, os códigos dos ativos são enviados à brapi; o extrato, a quantidade e o patrimônio não são enviados.") }
             Section("Conheça o iNVEST") {Button("Rever introdução e primeiros passos") {store.reviewTutorial()}}
+            Section("Assinatura") {
+                NavigationLink { SubscriptionView() } label: { Label("iNVEST Anual", systemImage: "creditcard") }
+            }
             Section("Família e iCloud") { NavigationLink("Família · convites e sincronização") {FamilySettingsView()} }
             Section("Seus dados") {
                 Button { do { exportURL = try store.exportBackup() } catch { store.errorMessage = error.localizedDescription } } label: { Label(store.canonicalPortfolio.family == nil ? "Preparar backup da carteira":"Preparar meu backup individual", systemImage: "square.and.arrow.up") }
@@ -151,6 +155,10 @@ struct PrivacyView: View {
                 Text("No modo individual, a carteira, os extratos importados e seus planos são armazenados no dispositivo. Não há cadastro de conta, publicidade ou rastreamento no iNVEST 2.0.")
                 Text("Ao ativar Família, os registros são sincronizados pelo CloudKit e compartilhados com os adultos convidados. Todos podem ver e editar as finanças. Uma cópia individual é salva no iCloud privado de cada participante; ela depende da última sincronização bem-sucedida. Chaves de API e os arquivos B3 originais não integram esse compartilhamento.")
                 Text("Os arquivos da carteira podem integrar o backup do iPhone conforme seus ajustes de iCloud. O compartilhamento de um backup depende de uma ação sua.")
+            }
+            Section("Assinatura e pagamentos") {
+                Text("A App Store processa a assinatura e os pagamentos. O iNVEST consulta o status da compra pela Apple para liberar o acesso. Você pode consultar e exportar seus registros a qualquer momento.")
+                Link("Política de privacidade do iNVEST", destination: SubscriptionView.privacyURL)
             }
             Section("Serviços externos") {
                 Text("Os tickers consultados são enviados à brapi. Indicadores macroeconômicos são consultados no Banco Central, e câmbio e cripto na AwesomeAPI. Os indicadores públicos são atualizados ao abrir o aplicativo ou ao solicitar uma atualização. Os serviços recebem metadados normais de conexão, como endereço IP.")

@@ -37,6 +37,36 @@ final class JourneyTests:XCTestCase {
         XCTAssertEqual(try XCTUnwrap(JourneyProjectionEngine.project(p,now:now)).capitalNow,130000)
         XCTAssertEqual(JourneyEngine.assets(p).knownGross,630000)
     }
+    func testProjectedIncomeTracksRentalTermAndCapitalShortfall() throws {
+        var portfolio = solo()
+        portfolio.wealthState.plan?.monthlyContribution = 0
+        var property = PropertyAsset()
+        property.rentalAmount = 1800
+        property.leaseEnd = c.date(byAdding: .month, value: 2, to: now)
+        portfolio.wealthState.properties = [property]
+        var cost = CashEntry()
+        cost.date = now
+        cost.amount = 300
+        cost.isExpense = true
+        cost.recurring = true
+        cost.propertyID = property.id
+        portfolio.wealthState.entries = [cost]
+
+        let report = try XCTUnwrap(JourneyProjectionEngine.project(portfolio, now: now, estimateDate: false))
+        let first = try XCTUnwrap(report.monthlyPoints.first)
+        XCTAssertEqual(report.externalMonthlyIncome[first.date], 1500)
+        XCTAssertEqual(report.estimatedMonthlyIncome(at: first), Decimal(first.incomeCapacity) + 1500)
+        let afterLease = try XCTUnwrap(report.monthlyPoints.first { $0.date > property.leaseEnd! })
+        XCTAssertEqual(report.externalMonthlyIncome[afterLease.date], -300)
+        XCTAssertEqual(report.estimatedMonthlyIncome(at: afterLease), max(0, Decimal(afterLease.incomeCapacity) - 300))
+
+        let shortfall = try XCTUnwrap(report.firstCapitalShortfall)
+        XCTAssertGreaterThan(shortfall, report.desiredDate)
+        let exhausted = try XCTUnwrap(report.monthlyPoints.first { $0.date == shortfall })
+        XCTAssertLessThan(exhausted.capital, 0)
+        XCTAssertEqual(report.estimatedMonthlyIncome(at: exhausted), 0)
+        XCTAssertFalse(report.feasible)
+    }
     func testGrossDenominatorStaysValidWithDebtAndMissingCashIsPartial() {
         var p=solo();p.availableCash=nil
         var debt=Liability();debt.balance=200000;p.wealthState.liabilities=[debt]

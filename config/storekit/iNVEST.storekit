@@ -1,0 +1,59 @@
+{
+  "identifier": "24358F21",
+  "nonRenewingSubscriptions": [],
+  "products": [],
+  "settings": {
+    "_applicationInternalID": "",
+    "_developerTeamID": "",
+    "_failTransactionsEnabled": false,
+    "_locale": "pt_BR",
+    "_storefront": "BRA",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [
+    {
+      "id": "87A344B0",
+      "name": "iNVEST",
+      "localizations": [
+        {
+          "displayName": "iNVEST",
+          "description": "Acesso completo ao iNVEST",
+          "locale": "pt_BR"
+        }
+      ],
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "59.90",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "CDA52F33",
+          "introductoryOffer": {
+            "displayPrice": "0",
+            "internalID": "689ADB6C",
+            "paymentMode": "free",
+            "subscriptionPeriod": "P1M"
+          },
+          "localizations": [
+            {
+              "description": "Acesso ao patrimônio, plano de renda, simulador e Radar.",
+              "displayName": "iNVEST Anual",
+              "locale": "pt_BR"
+            }
+          ],
+          "productID": "xiz.iNVEST.annual",
+          "recurringSubscriptionPeriod": "P1Y",
+          "referenceName": "iNVEST Anual",
+          "subscriptionGroupID": "87A344B0",
+          "type": "RecurringSubscription",
+          "winbackOffers": []
+        }
+      ]
+    }
+  ],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

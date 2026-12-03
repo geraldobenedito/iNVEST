@@ -313,6 +313,7 @@ public enum B3Importer {
         let symbol = extractSymbol(product)
         if source.contains("renda fixa") || source.contains("tesouro") { return .fixedIncome }
         if ["IVVB11", "WRLD11", "GOLD11", "NASD11", "ACWI11", "EURP11", "SPXI11"].contains(symbol) { return .global }
+        if symbol == "DIVO11" { return .brazilStocks }
         if source == "etf", normalize(type).contains("internacional") { return .global }
         if text.contains("imob") || text.contains("fii") || text.contains("fiagro") { return .realEstate }
         if text.range(of: "\\b(cdb|lci|lca|tesouro|debenture|cri|cra|lf|lft)\\b", options: .regularExpression) != nil { return .fixedIncome }

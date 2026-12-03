@@ -47,6 +47,7 @@ public enum FamilyImport {
         let after=try B3Importer.applying(selection,to:individual)
         var next=try merging(before:individual,after:after,canonical:canonical,personID:personID,scope:.person(personID))
         for joint in wholeJoint {if let i=next.positions.firstIndex(where:{$0.id==joint.id}) {next.positions[i]=joint}}
+        PortfolioTimeline.captureImport(selection, before: canonical, after: &next, ownerID: personID)
         let originalID = selection.fingerprint
         let batchID = (canonical.familyBatches ?? []).contains(where: { $0.id == originalID && !$0.undone })
             ? FamilyBatch.reprocessedID(originalID, version: selection.parserVersion) : originalID
@@ -69,7 +70,17 @@ public enum FamilyImport {
         func name(_ value:String)->String {value.hasPrefix(prefix) ? value:prefix+value}
         incoming.positions=incoming.positions.map {v in var x=v;x.id=name(x.id);x.importIdentity=x.importIdentity.map(name);return x}
         incoming.movements=incoming.movements.map {v in var x=v;x.id=name(x.id);x.legacyImportID=x.legacyImportID.map(name);return x}
-        incoming.imports=incoming.imports.map{v in var x=v;x.id=name(x.id);return x}
+        incoming.imports=incoming.imports.map { record in
+            var record = record
+            record.id = name(record.id)
+            if var mark = record.wealthMilestone, let balance = mark.individual {
+                mark.individual = nil
+                mark.family = nil
+                mark.members = [personID: balance]
+                record.wealthMilestone = mark
+            } else { record.wealthMilestone = nil }
+            return record
+        }
         var w=incoming.wealthState;w.journal=[];w.plan=nil;w.costEvents=w.costEvents.map{v in var x=v;x.sourceID=x.sourceID.map(name);return x};incoming.wealthState=w
         func sourceKey(_ key:String)->String {
             if key=="cash:solo" {return "cash:"+personID}

@@ -22,6 +22,13 @@ O iNVEST ajuda você a acompanhar quanto do seu patrimônio já gera renda e qua
 | **Renda** | Consulte dividendos, rendimentos, aluguéis e custos no extrato mensal e anual. O gráfico abre nos últimos 12 meses e permite alternar para a visão anual. |
 | **Radar e Mercado** | Veja sinais da carteira, metas de alocação, vencimentos, indicadores e cotações. Operações planejadas são anotações para acompanhamento. |
 
+### Calendário e simulador de renda
+
+- Em **Renda → Calendário de pagamentos**, confira os próximos meses, as estimativas e os recebimentos conciliados. Cupons, amortizações e resgates têm rótulos próprios.
+- Em **Plano → Programar títulos e cupons**, confirme a série e a fonte do valor por título. RendA+ e Educa+ geram 240 ou 60 parcelas a partir da conversão. O bruto pode ser calculado com o valor nominal integral informado e sua data. O valor líquido informado é usado na cobertura da meta.
+- Em **Plano → Simular renda futura**, defina capital, data e distribuição. O resultado separa proventos, parcelas e vendas. O assistente apresenta capital e data, distribuição, premissas de renda e resultado em quatro etapas.
+- A reserva, a programação de títulos e a simulação são configurações locais por carteira. As posições e os planos familiares continuam usando o armazenamento existente. **Meus dados** permite exportar as configurações locais.
+
 ### Aluguéis e renda realizada
 
 Cadastre o imóvel com a finalidade **Aluguel**, informe o valor mensal e a data de início da locação. O contrato pode ter término definido ou prazo indeterminado. Para registrar o pagamento efetivo, use **Renda → Registrar renda ou custo**, marque o lançamento como recebido e vincule-o ao imóvel.
@@ -79,7 +86,7 @@ Para rodar em aparelho ou validar compartilhamento real, configure uma equipe Ap
 | `Brand/` | Identidade visual e arquivos mestres do ícone e do logotipo. |
 | `iNVEST/`, `Components/`, `AppLoader/` | Código Xamarin histórico, preservado como referência de migração. |
 
-Esta publicação corresponde à **versão 2.0, build 230**. O número da compilação é definido em [`config/version.json`](config/version.json). Use `python3 scripts/generate_xcode_project.py` para regenerar o projeto ou acrescente `--increment-build` ao concluir um novo conjunto de ajustes.
+A versão configurada é **2.3**. O número da compilação é definido em [`config/version.json`](config/version.json). Use `python3 scripts/generate_xcode_project.py` para regenerar o projeto ou acrescente `--increment-build` ao concluir um novo conjunto de ajustes.
 
 ## Fontes e limites
 
@@ -89,4 +96,4 @@ Esta publicação corresponde à **versão 2.0, build 230**. O número da compil
 
 O iNVEST é uma ferramenta de organização e planejamento. Projeções são ilustrativas e valores sem cobertura suficiente podem aparecer como parciais. A importação B3 é feita por arquivo. O app não executa ordens, não apura impostos e não oferece recomendação individual de investimentos.
 
-Para detalhes, consulte o [guia de importação](docs/importacao-corretoras.md), a [arquitetura de Família](docs/familia-cloudkit.md), o [guia de indicadores](docs/indicadores-e-apis.md), o [suporte](SUPPORT.md) e a [política de privacidade](PRIVACY.md). Para relatar problemas, use o [GitHub Issues](https://github.com/geraldobenedito/iNVEST/issues). Mantenha extratos pessoais, chaves, backups e diagnósticos privados fora das issues.
+Para detalhes, consulte o [guia de importação](docs/importacao-corretoras.md), a [arquitetura de Família](docs/familia-cloudkit.md), a [auditoria de armazenamento e consultas](docs/armazenamento-desempenho.md), o [guia de indicadores](docs/indicadores-e-apis.md), o [suporte](SUPPORT.md) e a [política de privacidade](PRIVACY.md). Para relatar problemas, use o [GitHub Issues](https://github.com/geraldobenedito/iNVEST/issues). Mantenha extratos pessoais, chaves, backups e diagnósticos privados fora das issues.
